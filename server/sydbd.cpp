@@ -1,0 +1,1600 @@
+// sydbd: the on-phone half of sydb, an adb-like bridge for Symbian phones.
+//
+// Plain EXE, no window group, no active scheduler (everything blocks on the link). One request is
+// one JSON object per line; replies are one JSON object per line. Binary payloads (pull, push,
+// screenshot) follow their JSON header as raw bytes.
+//
+// Transports:
+//   tcp     RSocket listener (default port 5555); the physical phone's Wi-Fi path
+//   serial  RBusDevComm unit 1; the qembian virtual E51's second UART (a unix socket on the host)
+//
+// Configuration: C:\data\sydbd.ini (key=value lines: transport=tcp|serial, port=5555, serial=1),
+// overridden by command line switches --tcp[=PORT], --serial[=UNIT], --port=PORT.
+//
+// Protocol: docs/protocol.md. Build: server/build.sh.
+#include <e32base.h>
+#include <e32debug.h>
+#include <e32hal.h>
+#include <f32file.h>
+#include <d32comm.h>
+#include <w32std.h>
+#include <fbs.h>
+#include <hal.h>
+#include <es_sock.h>
+#include <in_sock.h>
+
+#define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
+
+
+static const char KVersion[] = "0.1.0";
+static const TInt KMaxLine = 8192;
+static const TInt KMaxFields = 16;
+static const TInt KChunk = 4096;
+
+// ------------------------------------------------------------------------------------------------
+// small helpers
+
+static TUint32 gCrcTable[256];
+static void CrcInit()
+	{
+	for (TUint32 i = 0; i < 256; i++)
+		{
+		TUint32 c = i;
+		for (TInt k = 0; k < 8; k++)
+			c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+		gCrcTable[i] = c;
+		}
+	}
+static TUint32 Crc(TUint32 aCrc, const TUint8* aP, TInt aLen)
+	{
+	TUint32 c = ~aCrc;
+	while (aLen-- > 0)
+		c = gCrcTable[(c ^ *aP++) & 0xff] ^ (c >> 8);
+	return ~c;
+	}
+
+// UTF-8 to UTF-16. Returns KErrOverflow when the output does not fit; bad input becomes U+FFFD.
+static TInt Utf8ToUtf16(const TDesC8& aIn, TDes& aOut)
+	{
+	aOut.Zero();
+	for (TInt i = 0; i < aIn.Length(); )
+		{
+		TUint c = aIn[i++];
+		TUint cp;
+		if (c < 0x80)
+			cp = c;
+		else if ((c & 0xE0) == 0xC0)
+			cp = (i >= aIn.Length()) ? 0xFFFD : (((c & 0x1F) << 6) | (aIn[i++] & 0x3F));
+		else if ((c & 0xF0) == 0xE0)
+			{
+			if (i + 1 >= aIn.Length()) { cp = 0xFFFD; i = aIn.Length(); }
+			else { cp = ((c & 0x0F) << 12) | ((aIn[i] & 0x3F) << 6) | (aIn[i + 1] & 0x3F); i += 2; }
+			}
+		else if ((c & 0xF8) == 0xF0)
+			{
+			if (i + 2 >= aIn.Length()) { cp = 0xFFFD; i = aIn.Length(); }
+			else
+				{
+				cp = ((c & 0x07) << 18) | ((aIn[i] & 0x3F) << 12) | ((aIn[i + 1] & 0x3F) << 6) | (aIn[i + 2] & 0x3F);
+				i += 3;
+				}
+			}
+		else
+			cp = 0xFFFD;
+		if (cp >= 0x10000)
+			{
+			if (aOut.Length() + 2 > aOut.MaxLength()) return KErrOverflow;
+			cp -= 0x10000;
+			aOut.Append((TUint16)(0xD800 + (cp >> 10)));
+			aOut.Append((TUint16)(0xDC00 + (cp & 0x3FF)));
+			}
+		else
+			{
+			if (aOut.Length() + 1 > aOut.MaxLength()) return KErrOverflow;
+			aOut.Append((TUint16)cp);
+			}
+		}
+	return KErrNone;
+	}
+
+// Append a JSON string body (no surrounding quotes): ASCII kept, the rest \uXXXX escaped.
+static void JsonEscapeInto(const TDesC& aIn, TDes8& aOut)
+	{
+	for (TInt i = 0; i < aIn.Length(); i++)
+		{
+		TUint c = aIn[i];
+		if (c == '"' || c == '\\')
+			{ aOut.Append('\\'); aOut.Append((TUint8)c); }
+		else if (c == 0x08) aOut.Append(_L8("\\b"));
+		else if (c == 0x0c) aOut.Append(_L8("\\f"));
+		else if (c == 0x0a) aOut.Append(_L8("\\n"));
+		else if (c == 0x0d) aOut.Append(_L8("\\r"));
+		else if (c == 0x09) aOut.Append(_L8("\\t"));
+		else if (c >= 0x20 && c < 0x7f)
+			aOut.Append((TUint8)c);
+		else if (c >= 0x10000)
+			{
+			TUint v = c - 0x10000;
+			aOut.AppendFormat(_L8("\\u%04x"), 0xD800 + (v >> 10));
+			aOut.AppendFormat(_L8("\\u%04x"), 0xDC00 + (v & 0x3FF));
+			}
+		else
+			aOut.AppendFormat(_L8("\\u%04x"), c);
+		}
+	}
+
+// ------------------------------------------------------------------------------------------------
+// link: the byte pipe under the protocol (serial or TCP)
+
+class MLink
+	{
+public:
+	virtual ~MLink() {}
+	virtual TInt Read(TUint8* aBuf, TInt aMax) = 0;	// blocks; >0 bytes, or a negative error
+	virtual TInt Write(const TDesC8& aData) = 0;		// all bytes or error
+	virtual void Close() = 0;
+	};
+
+class CSerialLink : public MLink
+	{
+public:
+	TInt Open(TInt aUnit);
+	TInt Read(TUint8* aBuf, TInt aMax);
+	TInt Write(const TDesC8& aData);
+	void Close();
+private:
+	RBusDevComm iComm;
+	TBuf8<512> iReadBuf;
+	};
+
+TInt CSerialLink::Open(TInt aUnit)
+	{
+	TInt r = User::LoadPhysicalDevice(_L("EUART"));
+	TInt rl = User::LoadLogicalDevice(_L("ECOMM"));
+	if ((r != KErrNone && r != KErrAlreadyExists) || (rl != KErrNone && rl != KErrAlreadyExists))
+		P("LoadPhysicalDevice EUART -> %d, LoadLogicalDevice ECOMM -> %d (retrying)", r, rl);
+	r = iComm.Open(aUnit);
+	if (r != KErrNone)
+		return r;
+	TCommConfig cfg;
+	iComm.Config(cfg);
+	cfg().iRate = EBps115200;
+	cfg().iDataBits = EData8;
+	cfg().iStopBits = EStop1;
+	cfg().iParity = EParityNone;
+	cfg().iHandshake = 0;
+	cfg().iTerminatorCount = 0;
+	TInt sc = iComm.SetConfig(cfg);
+	TInt sb = iComm.SetReceiveBufferLength(16384);
+	P("SetConfig -> %d, SetReceiveBufferLength -> %d", sc, sb);
+	return KErrNone;
+	}
+
+TInt CSerialLink::Read(TUint8* aBuf, TInt aMax)
+	{
+	TRequestStatus s;
+	iReadBuf.Zero();
+	iReadBuf.SetLength(0);
+	iComm.Read(s, iReadBuf, 1);
+	User::WaitForRequest(s);
+	if (s.Int() != KErrNone)
+		return s.Int();
+	TInt n = iReadBuf.Length();
+	if (n > aMax)
+		n = aMax;
+	Mem::Copy(aBuf, iReadBuf.Ptr(), n);
+	return n;
+	}
+
+TInt CSerialLink::Write(const TDesC8& aData)
+	{
+	if (aData.Length() == 0)
+		return KErrNone;
+	TRequestStatus s;
+	iComm.Write(s, aData);
+	User::WaitForRequest(s);
+	if (s.Int() != KErrNone)
+		P("serial write %d -> %d", aData.Length(), s.Int());
+	return s.Int();
+	}
+
+void CSerialLink::Close() { iComm.Close(); }
+
+class CTcpLink : public MLink
+	{
+public:
+	TInt Open(TInt aPort);
+	TInt Accept();			// blocks until a client connects
+	TInt Read(TUint8* aBuf, TInt aMax);
+	TInt Write(const TDesC8& aData);
+	void Close();
+private:
+	RSocketServ iSockServ;
+	RSocket iListen;
+	RSocket iConn;
+	TBool iSockServOpen, iListenOpen, iConnOpen;
+	};
+
+TInt CTcpLink::Open(TInt aPort)
+	{
+	TInt r = iSockServ.Connect();
+	if (r != KErrNone)
+		return r;
+	iSockServOpen = ETrue;
+	r = iListen.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp);
+	if (r != KErrNone)
+		return r;
+	iListenOpen = ETrue;
+	iListen.SetOpt(KSoReuseAddr, KSolInetIp, 1);
+	TInetAddr addr;
+	addr.SetAddress(KInetAddrAny);
+	addr.SetPort(aPort);
+	r = iListen.Bind(addr);
+	if (r != KErrNone)
+		return r;
+	r = iListen.Listen(1);
+	if (r != KErrNone)
+		return r;
+	P("listening on tcp port %d", aPort);
+	return KErrNone;
+	}
+
+TInt CTcpLink::Accept()
+	{
+	if (iConnOpen)
+		{
+		iConn.Close();
+		iConnOpen = EFalse;
+		}
+	TInt r = iConn.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp);
+	if (r != KErrNone)
+		return r;
+	iConnOpen = ETrue;
+	TRequestStatus s;
+	iListen.Accept(iConn, s);
+	User::WaitForRequest(s);
+	if (s.Int() != KErrNone)
+		return s.Int();
+	P("client connected");
+	iConn.SetOpt(KSOSendBuf, KSolInetIp, 16384);
+	iConn.SetOpt(KSORecvBuf, KSolInetIp, 16384);
+	return KErrNone;
+	}
+
+TInt CTcpLink::Read(TUint8* aBuf, TInt aMax)
+	{
+	TRequestStatus s;
+	TSockXfrLength len;
+	TPtr8 p(aBuf, 0, aMax);
+	iConn.RecvOneOrMore(p, 0, s, len);
+	User::WaitForRequest(s);
+	if (s.Int() != KErrNone)
+		return s.Int();
+	return p.Length();
+	}
+
+TInt CTcpLink::Write(const TDesC8& aData)
+	{
+	TInt o = 0;
+	while (o < aData.Length())
+		{
+		TRequestStatus s;
+		TSockXfrLength len;
+		TPtrC8 p(aData.Mid(o));
+		iConn.Send(p, 0, s, len);
+		User::WaitForRequest(s);
+		if (s.Int() != KErrNone)
+			return s.Int();
+		if (len() <= 0)
+			return KErrGeneral;
+		o += len();
+		}
+	return KErrNone;
+	}
+
+void CTcpLink::Close()
+	{
+	if (iConnOpen) { iConn.Close(); iConnOpen = EFalse; }
+	if (iListenOpen) { iListen.Close(); iListenOpen = EFalse; }
+	if (iSockServOpen) { iSockServ.Close(); iSockServOpen = EFalse; }
+	}
+
+// ------------------------------------------------------------------------------------------------
+// buffered channel: lines for JSON, exact byte counts for payloads
+
+class CChannel
+	{
+public:
+	CChannel();
+	~CChannel();
+	void SetLink(MLink* aLink);		// takes ownership
+	MLink* Link() { return iLink; }
+	void Reset();
+	TInt ReadLine(TDes8& aLine);
+	TInt ReadExact(TDes8& aBuf, TInt aLen);
+	TInt Write(const TDesC8& aData);
+private:
+	TInt Fill();
+	MLink* iLink;
+	HBufC8* iBuf;
+	TInt iStart, iEnd;
+	};
+
+CChannel::CChannel() : iLink(0), iBuf(0), iStart(0), iEnd(0) {}
+CChannel::~CChannel()
+	{
+	delete iBuf;
+	delete iLink;
+	}
+
+void CChannel::SetLink(MLink* aLink)
+	{
+	delete iLink;
+	iLink = aLink;
+	delete iBuf;
+	// HBufC8::New leaves Length() at 0; give the descriptor its full size so Mid()/operator[]
+	// over the buffered range are valid (the channel tracks its own iStart/iEnd).
+	iBuf = HBufC8::New(16384);
+	if (iBuf)
+		iBuf->Des().SetLength(iBuf->Des().MaxLength());
+	iStart = iEnd = 0;
+	}
+
+void CChannel::Reset() { iStart = iEnd = 0; }
+
+TInt CChannel::Fill()
+	{
+	if (!iLink || !iBuf)
+		return KErrNotReady;
+	if (iStart > 0)
+		{
+		TUint8* p = const_cast<TUint8*>(iBuf->Ptr());
+		TInt n = iEnd - iStart;
+		if (n > 0)
+			Mem::Move(p, p + iStart, n);
+		iStart = 0;
+		iEnd = n;
+		}
+	const TInt cap = iBuf->Des().MaxLength();
+	if (iEnd >= cap)
+		return KErrOverflow;
+	TInt r = iLink->Read(const_cast<TUint8*>(iBuf->Ptr()) + iEnd, cap - iEnd);
+	if (r < 0)
+		return r;
+	if (r == 0)
+		return KErrEof;
+	iEnd += r;
+	return KErrNone;
+	}
+
+TInt CChannel::ReadLine(TDes8& aLine)
+	{
+	aLine.SetLength(0);
+	for (;;)
+		{
+		const TUint8* buf = iBuf->Ptr();
+		for (TInt i = iStart; i < iEnd; i++)
+			{
+			if (buf[i] == '\n')
+				{
+				TInt n = i - iStart;
+				if (n > 0 && buf[i - 1] == '\r')
+					n--;
+				if (n > aLine.MaxLength())
+					n = aLine.MaxLength();
+				aLine.Copy(iBuf->Mid(iStart, n));
+				iStart = i + 1;
+				return aLine.Length();
+				}
+			}
+		if (iEnd - iStart >= aLine.MaxLength())
+			return KErrOverflow;
+		TInt r = Fill();
+		if (r != KErrNone)
+			return r;
+		}
+	}
+
+TInt CChannel::ReadExact(TDes8& aBuf, TInt aLen)
+	{
+	aBuf.SetLength(0);
+	if (aLen > aBuf.MaxLength())
+		return KErrOverflow;
+	while (aBuf.Length() < aLen)
+		{
+		TInt avail = iEnd - iStart;
+		if (avail > 0)
+			{
+			TInt n = aLen - aBuf.Length();
+			if (n > avail)
+				n = avail;
+			aBuf.Append(iBuf->Mid(iStart, n));
+			iStart += n;
+			continue;
+			}
+		TInt r = Fill();
+		if (r != KErrNone)
+			return r;
+		}
+	return KErrNone;
+	}
+
+TInt CChannel::Write(const TDesC8& aData)
+	{
+	if (!iLink)
+		return KErrNotReady;
+	return iLink->Write(aData);
+	}
+
+// ------------------------------------------------------------------------------------------------
+// request: a flat JSON object with string, integer and boolean values
+
+class CRequest
+	{
+public:
+	CRequest() : iId(0), iCount(0) {}
+	TInt Parse(const TDesC8& aLine);
+	TInt Id() const { return iId; }
+	TBool Has(const char* aKey) const;
+	TInt Int(const char* aKey, TInt aDef) const;
+	TBool Bool(const char* aKey, TBool aDef) const;
+	TInt Str(const char* aKey, TDes& aOut) const;		// UTF-8 in the line to UTF-16
+	TInt Str8(const char* aKey, TDes8& aOut) const;	// raw bytes (hex fields)
+private:
+	struct TField
+		{
+		TBuf8<24> iKey;
+		TBuf8<1024> iVal;
+		TInt iNum;
+		TBool iIsStr;
+		};
+	TField iField[KMaxFields];
+	TInt iCount;
+	TInt iId;
+	TField* Find(const char* aKey) const;
+	};
+
+CRequest::TField* CRequest::Find(const char* aKey) const
+	{
+	TPtrC8 k((const TUint8*)aKey);
+	for (TInt i = 0; i < iCount; i++)
+		if (iField[i].iKey == k)
+			return const_cast<TField*>(&iField[i]);
+	return 0;
+	}
+
+static TInt Hex4(const TDesC8& aS, TInt aAt)
+	{
+	TInt v = 0;
+	for (TInt i = 0; i < 4; i++)
+		{
+		TUint8 c = aS[aAt + i];
+		TInt d;
+		if (c >= '0' && c <= '9') d = c - '0';
+		else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+		else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+		else return -1;
+		v = v * 16 + d;
+		}
+	return v;
+	}
+
+static void SlashToBack(TDes& aPath)
+	{
+	for (TInt i = 0; i < aPath.Length(); i++)
+		if (aPath[i] == '/')
+			aPath[i] = '\\';
+	}
+
+static void AppendUtf8(TDes8& aOut, TUint aCp)
+	{
+	if (aCp < 0x80)
+		aOut.Append((TUint8)aCp);
+	else if (aCp < 0x800)
+		{
+		aOut.Append((TUint8)(0xC0 | (aCp >> 6)));
+		aOut.Append((TUint8)(0x80 | (aCp & 0x3F)));
+		}
+	else if (aCp < 0x10000)
+		{
+		aOut.Append((TUint8)(0xE0 | (aCp >> 12)));
+		aOut.Append((TUint8)(0x80 | ((aCp >> 6) & 0x3F)));
+		aOut.Append((TUint8)(0x80 | (aCp & 0x3F)));
+		}
+	else
+		{
+		aOut.Append((TUint8)(0xF0 | (aCp >> 18)));
+		aOut.Append((TUint8)(0x80 | ((aCp >> 12) & 0x3F)));
+		aOut.Append((TUint8)(0x80 | ((aCp >> 6) & 0x3F)));
+		aOut.Append((TUint8)(0x80 | (aCp & 0x3F)));
+		}
+	}
+
+// Decode a string body starting after the opening quote; stops at the closing quote.
+static TInt ParseJsonString(const TDesC8& aS, TInt& aPos, TDes8& aOut)
+	{
+	aOut.SetLength(0);
+	while (aPos < aS.Length())
+		{
+		TUint8 c = aS[aPos++];
+		if (c == '"')
+			return KErrNone;
+		if (c == '\\')
+			{
+			if (aPos >= aS.Length())
+				return KErrArgument;
+			TUint8 e = aS[aPos++];
+			switch (e)
+				{
+			case '"': case '\\': case '/': aOut.Append(e); break;
+			case 'b': aOut.Append(0x08); break;
+			case 'f': aOut.Append(0x0c); break;
+			case 'n': aOut.Append(0x0a); break;
+			case 'r': aOut.Append(0x0d); break;
+			case 't': aOut.Append(0x09); break;
+			case 'u':
+				{
+				if (aPos + 4 > aS.Length())
+					return KErrArgument;
+				TInt v = Hex4(aS, aPos);
+				if (v < 0)
+					return KErrArgument;
+				aPos += 4;
+				AppendUtf8(aOut, (TUint)v);
+				break;
+				}
+			default:
+				return KErrArgument;
+				}
+			}
+		else
+			aOut.Append(c);
+		}
+	return KErrArgument;
+	}
+
+TInt CRequest::Parse(const TDesC8& aLine)
+	{
+	iCount = 0;
+	iId = 0;
+	TInt p = 0;
+	const TInt n = aLine.Length();
+	while (p < n && (aLine[p] == ' ' || aLine[p] == '\t')) p++;
+	if (p >= n || aLine[p] != '{')
+		return KErrArgument;
+	p++;
+	for (;;)
+		{
+		while (p < n && (aLine[p] == ' ' || aLine[p] == '\t' || aLine[p] == ',')) p++;
+		if (p >= n)
+			return KErrArgument;
+		if (aLine[p] == '}')
+			{
+			p++;
+			break;
+			}
+		if (aLine[p] != '"' || iCount >= KMaxFields)
+			return KErrArgument;
+		p++;
+		TField& f = iField[iCount];
+		f.iVal.SetLength(0);
+		f.iNum = 0;
+		f.iIsStr = EFalse;
+		TInt keyEnd = p;
+		while (keyEnd < n && aLine[keyEnd] != '"') keyEnd++;
+		if (keyEnd >= n || keyEnd - p > 23)
+			return KErrArgument;
+		f.iKey.Copy(aLine.Mid(p, keyEnd - p));
+		p = keyEnd + 1;
+		while (p < n && (aLine[p] == ' ' || aLine[p] == '\t')) p++;
+		if (p >= n || aLine[p] != ':')
+			return KErrArgument;
+		p++;
+		while (p < n && (aLine[p] == ' ' || aLine[p] == '\t')) p++;
+		if (p >= n)
+			return KErrArgument;
+		if (aLine[p] == '"')
+			{
+			p++;
+			TInt r = ParseJsonString(aLine, p, f.iVal);
+			if (r != KErrNone)
+				return r;
+			f.iIsStr = ETrue;
+			}
+		else if (aLine.Mid(p, 4) == _L8("true"))
+			{ f.iNum = 1; p += 4; }
+		else if (aLine.Mid(p, 5) == _L8("false"))
+			{ f.iNum = 0; p += 5; }
+		else if (aLine.Mid(p, 4) == _L8("null"))
+			{ f.iNum = 0; p += 4; }
+		else
+			{
+			TBool neg = EFalse;
+			if (aLine[p] == '-') { neg = ETrue; p++; }
+			TInt start = p;
+			TInt v = 0;
+			while (p < n && aLine[p] >= '0' && aLine[p] <= '9')
+				{ v = v * 10 + (aLine[p] - '0'); p++; }
+			if (p == start)
+				return KErrArgument;
+			f.iNum = neg ? -v : v;
+			}
+		iCount++;
+		}
+	while (p < n && (aLine[p] == ' ' || aLine[p] == '\t')) p++;
+	if (p < n)
+		return KErrArgument;
+	TField* id = Find("id");
+	if (id)
+		iId = id->iNum;
+	return KErrNone;
+	}
+
+TBool CRequest::Has(const char* aKey) const { return Find(aKey) != 0; }
+
+TInt CRequest::Int(const char* aKey, TInt aDef) const
+	{
+	TField* f = Find(aKey);
+	return f ? f->iNum : aDef;
+	}
+
+TBool CRequest::Bool(const char* aKey, TBool aDef) const
+	{
+	TField* f = Find(aKey);
+	return f ? (f->iNum != 0) : aDef;
+	}
+
+TInt CRequest::Str(const char* aKey, TDes& aOut) const
+	{
+	TField* f = Find(aKey);
+	if (!f)
+		return KErrNotFound;
+	if (!f->iIsStr)
+		return KErrArgument;
+	return Utf8ToUtf16(f->iVal, aOut);
+	}
+
+TInt CRequest::Str8(const char* aKey, TDes8& aOut) const
+	{
+	TField* f = Find(aKey);
+	if (!f)
+		return KErrNotFound;
+	if (!f->iIsStr)
+		return KErrArgument;
+	aOut.Copy(f->iVal);
+	return KErrNone;
+	}
+
+// ------------------------------------------------------------------------------------------------
+// writer: one JSON reply line, streamed through a small buffer
+
+class CWriter
+	{
+public:
+	CWriter(CChannel& aCh) : iCh(aCh) { iBuf.Zero(); }
+	void Begin(TInt aId);
+	void Fail(TInt aId, TInt aCode, const char* aMsg);
+	void KeyStr(const char* aKey, const TDesC& aVal);
+	void KeyAscii(const char* aKey, const char* aVal);
+	void KeyInt(const char* aKey, TInt aVal);
+	void KeyUint(const char* aKey, TUint aVal);
+	void KeyHex(const char* aKey, TUint aVal);
+	void Raw(const char* aJson);
+	void RawDes(const TDesC8& aData);
+	void End();
+private:
+	void Chunk(const TDesC8& aData);
+	void Flush();
+	CChannel& iCh;
+	TBuf8<1024> iBuf;
+	};
+
+void CWriter::Flush()
+	{
+	if (iBuf.Length())
+		{
+		iCh.Write(iBuf);
+		iBuf.Zero();
+		}
+	}
+
+void CWriter::Chunk(const TDesC8& aData)
+	{
+	if (aData.Length() <= iBuf.MaxLength() - iBuf.Length())
+		{
+		iBuf.Append(aData);
+		return;
+		}
+	Flush();
+	if (aData.Length() > iBuf.MaxLength())
+		iCh.Write(aData);
+	else
+		iBuf.Append(aData);
+	}
+
+void CWriter::Begin(TInt aId)
+	{
+	TBuf8<32> b;
+	b.Append(_L8("{\"id\":"));
+	b.AppendNum(aId);
+	b.Append(_L8(",\"ok\":true"));
+	Chunk(b);
+	}
+
+void CWriter::Fail(TInt aId, TInt aCode, const char* aMsg)
+	{
+	TBuf8<256> b;
+	b.Append(_L8("{\"id\":"));
+	b.AppendNum(aId);
+	b.Append(_L8(",\"ok\":false,\"error\":\""));
+	b.Append(TPtrC8((const TUint8*)aMsg));
+	b.Append(_L8("\",\"code\":"));
+	b.AppendNum(aCode);
+	b.Append(_L8("}\n"));
+	Chunk(b);
+	Flush();
+	}
+
+void CWriter::KeyStr(const char* aKey, const TDesC& aVal)
+	{
+	TBuf8<2048> b;
+	b.Append(_L8(",\""));
+	b.Append(TPtrC8((const TUint8*)aKey));
+	b.Append(_L8("\":\""));
+	JsonEscapeInto(aVal, b);
+	b.Append('"');
+	Chunk(b);
+	}
+
+void CWriter::KeyAscii(const char* aKey, const char* aVal)
+	{
+	TBuf8<256> b;
+	b.Append(_L8(",\""));
+	b.Append(TPtrC8((const TUint8*)aKey));
+	b.Append(_L8("\":\""));
+	b.Append(TPtrC8((const TUint8*)aVal));
+	b.Append('"');
+	Chunk(b);
+	}
+
+void CWriter::KeyInt(const char* aKey, TInt aVal)
+	{
+	TBuf8<40> b;
+	b.Append(_L8(",\""));
+	b.Append(TPtrC8((const TUint8*)aKey));
+	b.Append(_L8("\":"));
+	b.AppendNum(aVal);
+	Chunk(b);
+	}
+
+void CWriter::KeyUint(const char* aKey, TUint aVal)
+	{
+	TBuf8<40> b;
+	b.Append(_L8(",\""));
+	b.Append(TPtrC8((const TUint8*)aKey));
+	b.Append(_L8("\":"));
+	b.AppendNum(aVal);
+	Chunk(b);
+	}
+
+void CWriter::KeyHex(const char* aKey, TUint aVal)
+	{
+	TBuf8<40> b;
+	b.Append(_L8(",\""));
+	b.Append(TPtrC8((const TUint8*)aKey));
+	b.Append(_L8("\":\"0x"));
+	b.AppendNum(aVal, EHex);
+	b.Append('"');
+	Chunk(b);
+	}
+
+void CWriter::Raw(const char* aJson) { Chunk(TPtrC8((const TUint8*)aJson)); }
+void CWriter::RawDes(const TDesC8& aData) { Chunk(aData); }
+
+void CWriter::End()
+	{
+	Chunk(TPtrC8((const TUint8*)"}\n"));
+	Flush();
+	}
+
+// ------------------------------------------------------------------------------------------------
+// the server
+
+class CServer
+	{
+public:
+	CServer() : iLinkKind(0), iPort(5555), iUnit(1) {}
+	TInt Run();
+private:
+	TInt LoadConfig();
+	TInt ParseArgs(const TDesC& aCmdLine);
+	TInt OpenTransport();
+	void Serve();
+	void ServeLines();
+	TBool DoRequest(const CRequest& aReq);
+	void SendError(const CRequest& aReq, TInt aCode, const char* aMsg);
+	void CmdPing(const CRequest& aReq);
+	void CmdInfo(const CRequest& aReq);
+	void CmdLs(const CRequest& aReq);
+	void CmdPull(const CRequest& aReq);
+	void CmdPush(const CRequest& aReq);
+	TInt CmdScreenshot(const CRequest& aReq);
+	void CmdKey(const CRequest& aReq);
+	TUint32 ReqCrc(const CRequest& aReq, TBool& aHas) const;
+	TInt KeyCode(const TDesC8& aName) const;
+
+	RFs iFs;
+	CChannel iChannel;
+	TInt iLinkKind;		// 0 tcp, 1 serial
+	TInt iPort;
+	TInt iUnit;
+	};
+
+TInt CServer::LoadConfig()
+	{
+	RFile f;
+	TInt r = f.Open(iFs, _L("C:\\data\\sydbd.ini"), EFileRead | EFileShareReadersOnly);
+	if (r != KErrNone)
+		return KErrNone;
+	TBuf8<2048> data;
+	f.Read(data);
+	f.Close();
+	TInt p = 0;
+	while (p < data.Length())
+		{
+		TInt e = p;
+		while (e < data.Length() && data[e] != '\n' && data[e] != '\r') e++;
+		TPtrC8 line = data.Mid(p, e - p);
+		p = e + 1;
+		if (line.Length() == 0 || line[0] == '#')
+			continue;
+		TInt eq = line.Locate('=');
+		if (eq <= 0)
+			continue;
+		TPtrC8 key = line.Left(eq);
+		TPtrC8 val = line.Mid(eq + 1);
+		TLex8 lx(val);
+		TInt v = 0;
+		if (key == _L8("transport"))
+			iLinkKind = val.Left(3).CompareF(_L8("ser")) == 0 ? 1 : 0;
+		else if (key == _L8("port") && lx.Val(v) == KErrNone)
+			iPort = v;
+		else if (key == _L8("serial") && lx.Val(v) == KErrNone)
+			iUnit = v;
+		}
+	return KErrNone;
+	}
+
+TInt CServer::ParseArgs(const TDesC& aCmdLine)
+	{
+	TLex l(aCmdLine);
+	TBuf<128> tok;
+	for (;;)
+		{
+		l.SkipSpace();
+		if (l.Eos())
+			break;
+		tok.Zero();
+		if (l.Peek() == '"')
+			{
+			l.Inc();
+			while (!l.Eos() && l.Peek() != '"')
+				tok.Append(l.Get());
+			if (!l.Eos()) l.Inc();
+			}
+		else
+			{
+			while (!l.Eos() && l.Peek() != ' ')
+				tok.Append(l.Get());
+			}
+		if (tok.Left(6) == _L("--tcp"))
+			{
+			iLinkKind = 0;
+			if (tok.Length() > 7 && tok[6] == '=')
+				{
+				TLex x(tok.Mid(7));
+				TInt v;
+				if (x.Val(v) == KErrNone) iPort = v;
+				}
+			}
+		else if (tok.Left(8) == _L("--serial"))
+			{
+			iLinkKind = 1;
+			if (tok.Length() > 9 && tok[8] == '=')
+				{
+				TLex x(tok.Mid(9));
+				TInt v;
+				if (x.Val(v) == KErrNone) iUnit = v;
+				}
+			}
+		else if (tok.Left(7) == _L("--port="))
+			{
+			TLex x(tok.Mid(7));
+			TInt v;
+			if (x.Val(v) == KErrNone) iPort = v;
+			}
+		}
+	return KErrNone;
+	}
+
+TInt CServer::OpenTransport()
+	{
+	if (iLinkKind == 1)
+		{
+		CSerialLink* s = new CSerialLink;
+		if (!s)
+			return KErrNoMemory;
+		TInt r = KErrGeneral;
+		for (TInt i = 0; i < 120; i++)	// started early, before the UART driver is ready
+			{
+			r = s->Open(iUnit);
+			if (r == KErrNone)
+				break;
+			User::After(500000);
+			}
+		P("serial unit %d open -> %d", iUnit, r);
+		if (r != KErrNone)
+			{
+			delete s;
+			return r;
+			}
+		iChannel.SetLink(s);
+		// A greeting on the wire also tells qembian's serial chardev that the UART is alive;
+		// the host skips replies whose id it did not ask for.
+		TBuf8<96> hello;
+		hello.Append(_L8("{\"event\":\"hello\",\"ver\":\""));
+		hello.Append(TPtrC8((const TUint8*)KVersion));
+		hello.Append(_L8("\",\"transport\":\"serial\"}\n"));
+		TInt hw = iChannel.Write(hello);
+		P("hello write -> %d", hw);
+		return KErrNone;
+		}
+	CTcpLink* t = new CTcpLink;
+	if (!t)
+		return KErrNoMemory;
+	TInt r = t->Open(iPort);
+	if (r != KErrNone)
+		{
+		P("tcp open -> %d", r);
+		delete t;
+		return r;
+		}
+	iChannel.SetLink(t);
+	return KErrNone;
+	}
+
+TInt CServer::Run()
+	{
+	TInt r = iFs.Connect();
+	if (r != KErrNone)
+		return r;
+	LoadConfig();
+	TBuf<256> cmd;
+	User::CommandLine(cmd);
+	ParseArgs(cmd);
+	P("sydbd %s: transport %s", KVersion, iLinkKind ? "serial" : "tcp");
+	r = OpenTransport();
+	if (r != KErrNone)
+		{
+		P("no transport: %d", r);
+		iFs.Close();
+		return r;
+		}
+	Serve();
+	iChannel.SetLink(0);
+	iFs.Close();
+	return KErrNone;
+	}
+
+void CServer::Serve()
+	{
+	if (iLinkKind == 1)
+		{
+		ServeLines();
+		return;
+		}
+	CTcpLink* t = (CTcpLink*)iChannel.Link();
+	for (;;)
+		{
+		TInt r = t->Accept();
+		if (r != KErrNone)
+			{
+			P("accept -> %d", r);
+			User::After(1000000);
+			continue;
+			}
+		iChannel.Reset();
+		ServeLines();
+		P("client gone");
+		}
+	}
+
+void CServer::ServeLines()
+	{
+	// both are big: the stack is small on purpose (no deep call trees here)
+	HBufC8* lineBuf = HBufC8::New(KMaxLine);
+	CRequest* req = new CRequest;
+	if (!lineBuf || !req)
+		{
+		delete lineBuf;
+		delete req;
+		return;
+		}
+	TPtr8 line(const_cast<TUint8*>(lineBuf->Ptr()), 0, KMaxLine);
+	for (;;)
+		{
+		TInt r = iChannel.ReadLine(line);
+		if (r <= 0)
+			{
+			if (iLinkKind == 1)
+				{
+				// qembian's UART reports the end of a host connection as a read error: keep serving
+				static TInt said;
+				if (said++ < 3)
+					P("serial read -> %d (waiting for the next client)", r);
+				iChannel.Reset();
+				User::After(200000);
+				continue;
+				}
+			if (r < 0)
+				P("link read -> %d", r);
+			delete req;
+			delete lineBuf;
+			return;
+			}
+		if (req->Parse(line) != KErrNone)
+			{
+			P("bad request line");
+			CWriter w(iChannel);
+			w.Fail(0, KErrArgument, "bad request line");
+			continue;
+			}
+		if (!DoRequest(*req))
+			{
+			delete req;
+			delete lineBuf;
+			return;
+			}
+		}
+	}
+
+TBool CServer::DoRequest(const CRequest& aReq)
+	{
+	TBuf<32> op;
+	if (!aReq.Has("op") || aReq.Str("op", op) != KErrNone)
+		{
+		SendError(aReq, KErrArgument, "missing op");
+		return ETrue;
+		}
+	P("op %d", (TInt)op.Length());
+	if (op == _L("ping")) CmdPing(aReq);
+	else if (op == _L("info")) CmdInfo(aReq);
+	else if (op == _L("ls")) CmdLs(aReq);
+	else if (op == _L("pull")) CmdPull(aReq);
+	else if (op == _L("push")) CmdPush(aReq);
+	else if (op == _L("screenshot")) CmdScreenshot(aReq);
+	else if (op == _L("key")) CmdKey(aReq);
+	else SendError(aReq, KErrNotSupported, "unknown op");
+	return ETrue;
+	}
+
+void CServer::SendError(const CRequest& aReq, TInt aCode, const char* aMsg)
+	{
+	CWriter w(iChannel);
+	w.Fail(aReq.Id(), aCode, aMsg);
+	}
+
+void CServer::CmdPing(const CRequest& aReq)
+	{
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.Raw(",\"pong\":true");
+	w.KeyAscii("ver", KVersion);
+	w.KeyUint("uptime_ms", (TUint)User::TickCount());
+	w.End();
+	}
+
+void CServer::CmdInfo(const CRequest& aReq)
+	{
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.KeyAscii("ver", KVersion);
+	w.KeyAscii("transport", iLinkKind ? "serial" : "tcp");
+	w.KeyUint("uptime_ms", (TUint)User::TickCount());
+	TInt v = 0;
+	if (HAL::Get(HALData::EManufacturer, v) == KErrNone)
+		w.KeyInt("manufacturer", v);
+	if (HAL::Get(HALData::EModel, v) == KErrNone)
+		w.KeyInt("model", v);
+	if (HAL::Get(HALData::EManufacturerSoftwareBuild, v) == KErrNone)
+		w.KeyInt("sw_version", v);
+	RWsSession ws;
+	if (ws.Connect() == KErrNone)
+		{
+		CWsScreenDevice* sd = new CWsScreenDevice(ws);
+		if (sd && sd->Construct() == KErrNone)
+			{
+			TSize sz = sd->SizeInPixels();
+			TBuf8<96> b;
+			b.Append(_L8(",\"screen\":{\"w\":"));
+			b.AppendNum(sz.iWidth);
+			b.Append(_L8(",\"h\":"));
+			b.AppendNum(sz.iHeight);
+			b.Append(_L8(",\"mode\":"));
+			b.AppendNum((TInt)sd->DisplayMode());
+			b.Append('}');
+			w.RawDes(b);
+			}
+		delete sd;
+		ws.Close();
+		}
+	w.End();
+	}
+
+void CServer::CmdLs(const CRequest& aReq)
+	{
+	TFileName path;
+	if (aReq.Str("path", path) != KErrNone)
+		path = _L("C:\\");
+	SlashToBack(path);
+	if (path.Length() > 0 && path[path.Length() - 1] != '\\' && path.Locate('*') < 0 && path.Locate('?') < 0)
+		path.Append('\\');		// GetDir("C:\\data") matches the entry, not its contents
+	CDir* dir = 0;
+	TInt r = iFs.GetDir(path, KEntryAttMaskSupported, ESortByName, dir);
+	if (r != KErrNone)
+		{
+		SendError(aReq, r, "getdir failed");
+		return;
+		}
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.KeyStr("path", path);
+	w.Raw(",\"items\":[");
+	for (TInt i = 0; i < dir->Count(); i++)
+		{
+		const TEntry& e = (*dir)[i];
+		if (i > 0)
+			w.Raw(",");
+		TBuf8<1800> nb;
+		nb.Append(_L8("{\"name\":\""));
+		JsonEscapeInto(e.iName, nb);
+		if (e.iAtt & KEntryAttDir)
+			nb.Append(_L8("\",\"type\":\"dir\""));
+		else
+			nb.Append(_L8("\",\"type\":\"file\""));
+		nb.Append(_L8(",\"size\":"));
+		nb.AppendNum(e.iSize);
+		nb.Append(_L8(",\"mtime\":\""));
+		TDateTime dt = e.iModified.DateTime();
+		nb.AppendNum((dt.Year() / 1000) % 10);
+		nb.AppendNum((dt.Year() / 100) % 10);
+		nb.AppendNum((dt.Year() / 10) % 10);
+		nb.AppendNum(dt.Year() % 10);
+		nb.Append('-');
+		if (dt.Month() < 10) nb.Append('0');
+		nb.AppendNum(dt.Month());
+		nb.Append('-');
+		if (dt.Day() < 10) nb.Append('0');
+		nb.AppendNum(dt.Day());
+		nb.Append('T');
+		if (dt.Hour() < 10) nb.Append('0');
+		nb.AppendNum(dt.Hour());
+		nb.Append(':');
+		if (dt.Minute() < 10) nb.Append('0');
+		nb.AppendNum(dt.Minute());
+		nb.Append(':');
+		if (dt.Second() < 10) nb.Append('0');
+		nb.AppendNum(dt.Second());
+		nb.Append(_L8("\",\"attrs\":"));
+		nb.AppendNum((TInt)e.iAtt);
+		nb.Append('}');
+		w.RawDes(nb);
+		}
+	w.Raw("]");
+	w.End();
+	delete dir;
+	}
+
+TUint32 CServer::ReqCrc(const CRequest& aReq, TBool& aHas) const
+	{
+	aHas = EFalse;
+	TBuf8<32> s;
+	if (aReq.Str8("crc32", s) != KErrNone)
+		return 0;
+	aHas = ETrue;
+	TLex8 lx(s);
+	if (s.Length() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
+		lx = TLex8(s.Mid(2));
+	TUint32 v = 0;
+	if (lx.Val(v, s.Length() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') ? EHex : EDecimal) != KErrNone)
+		return 0;
+	return v;
+	}
+
+void CServer::CmdPull(const CRequest& aReq)
+	{
+	TFileName path;
+	if (aReq.Str("path", path) != KErrNone)
+		{
+		SendError(aReq, KErrArgument, "missing path");
+		return;
+		}
+	SlashToBack(path);
+	RFile f;
+	TInt r = f.Open(iFs, path, EFileRead | EFileShareReadersOnly);
+	if (r != KErrNone)
+		{
+		SendError(aReq, r, "open failed");
+		return;
+		}
+	TInt total = 0;
+	f.Size(total);
+	TInt off = aReq.Int("offset", 0);
+	if (off < 0) off = 0;
+	if (off > total) off = total;
+	TInt len = total - off;
+	TInt want = aReq.Int("len", -1);
+	if (want >= 0 && want < len) len = want;
+	if (len < 0) len = 0;
+	TUint32 crc = 0;
+	HBufC8* buf = HBufC8::New(KChunk);
+	if (!buf)
+		{
+		f.Close();
+		SendError(aReq, KErrNoMemory, "no memory");
+		return;
+		}
+	f.Seek(ESeekStart, off);
+	TInt left = len;
+	while (left > 0)
+		{
+		TInt n = left < KChunk ? left : KChunk;
+		TPtr8 d(buf->Des());
+		d.SetLength(0);
+		r = f.Read(d, n);
+		if (r != KErrNone || buf->Length() == 0)
+			break;
+		crc = Crc(crc, buf->Ptr(), buf->Length());
+		left -= buf->Length();
+		}
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.Raw(",\"format\":\"raw\"");
+	w.KeyInt("size", len);
+	w.KeyInt("total", total);
+	w.KeyHex("crc32", crc);
+	w.End();
+	f.Seek(ESeekStart, off);
+	left = len;
+	while (left > 0)
+		{
+		TInt n = left < KChunk ? left : KChunk;
+		TPtr8 d(buf->Des());
+		d.SetLength(0);
+		r = f.Read(d, n);
+		if (r != KErrNone || buf->Length() == 0)
+			break;
+		iChannel.Write(buf->Des());
+		left -= buf->Length();
+		}
+	f.Close();
+	delete buf;
+	}
+
+void CServer::CmdPush(const CRequest& aReq)
+	{
+	TFileName path;
+	TInt size = aReq.Int("size", -1);
+	if (aReq.Str("path", path) != KErrNone || size < 0)
+		{
+		SendError(aReq, KErrArgument, "push needs path and size");
+		return;
+		}
+	SlashToBack(path);
+	if (aReq.Bool("mkdir", EFalse))
+		{
+		TInt p = path.LocateReverse('\\');
+		if (p > 0)
+			iFs.MkDirAll(path.Left(p));
+		}
+	TFileName tmp(path);
+	tmp.Append(_L(".sydb-tmp"));
+	RFile f;
+	TInt r = f.Replace(iFs, tmp, EFileWrite | EFileShareAny);
+	if (r != KErrNone)
+		{
+		SendError(aReq, r, "cannot create temp file");
+		return;
+		}
+	{
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.Raw(",\"go\":true");
+	w.End();
+	}
+	HBufC8* buf = HBufC8::New(KChunk);
+	if (!buf)
+		{
+		f.Close();
+		iFs.Delete(tmp);
+		return;
+		}
+	TUint32 crc = 0;
+	TInt left = size;
+	TBool failed = EFalse;
+	while (left > 0)
+		{
+		TInt n = left < KChunk ? left : KChunk;
+		TPtr8 d(buf->Des());
+		d.SetLength(0);
+		r = iChannel.ReadExact(d, n);
+		if (r != KErrNone)
+			{
+			failed = ETrue;
+			break;
+			}
+		crc = Crc(crc, buf->Ptr(), buf->Length());
+		r = f.Write(buf->Des());
+		if (r != KErrNone)
+			{
+			failed = ETrue;
+			break;
+			}
+		left -= n;
+		}
+	f.Close();
+	delete buf;
+	if (failed)
+		{
+		iFs.Delete(tmp);
+		return;	// the link is broken, nothing to reply on
+		}
+	TBool hasCrc;
+	TUint32 want = ReqCrc(aReq, hasCrc);
+	if (hasCrc && want != crc)
+		{
+		iFs.Delete(tmp);
+		SendError(aReq, KErrCorrupt, "crc mismatch");
+		return;
+		}
+	iFs.Delete(path);
+	r = iFs.Rename(tmp, path);
+	if (r != KErrNone)
+		{
+		iFs.Delete(tmp);
+		SendError(aReq, r, "rename failed");
+		return;
+		}
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.KeyInt("size", size);
+	w.KeyHex("crc32", crc);
+	w.End();
+	}
+
+TInt CServer::CmdScreenshot(const CRequest& aReq)
+	{
+	RWsSession ws;
+	TInt r = ws.Connect();
+	if (r != KErrNone)
+		{
+		SendError(aReq, r, "window server not available");
+		return KErrNone;
+		}
+	CWsScreenDevice* sd = new CWsScreenDevice(ws);
+	if (!sd)
+		{
+		ws.Close();
+		SendError(aReq, KErrNoMemory, "no memory");
+		return KErrNone;
+		}
+	r = sd->Construct();
+	if (r != KErrNone)
+		{
+		delete sd;
+		ws.Close();
+		SendError(aReq, r, "screen device failed");
+		return KErrNone;
+		}
+	TSize sz = sd->SizeInPixels();
+	CFbsBitmap* bmp = new CFbsBitmap();
+	if (!bmp)
+		{
+		delete sd;
+		ws.Close();
+		SendError(aReq, KErrNoMemory, "no memory");
+		return KErrNone;
+		}
+	r = bmp->Create(sz, sd->DisplayMode());
+	if (r == KErrNone)
+		r = sd->CopyScreenToBitmap(bmp);
+	if (r != KErrNone)
+		{
+		delete bmp;
+		delete sd;
+		ws.Close();
+		SendError(aReq, r, "screen capture failed");
+		return KErrNone;
+		}
+	TInt w = sz.iWidth;
+	TInt h = sz.iHeight;
+	const TInt imgSize = w * 4 * h;
+
+	CWriter out(iChannel);
+	out.Begin(aReq.Id());
+	out.Raw(",\"format\":\"bmp\"");
+	out.KeyInt("w", w);
+	out.KeyInt("h", h);
+	out.KeyInt("size", 54 + imgSize);
+	out.End();
+
+	TBuf8<64> hdr;
+	hdr.Append('B'); hdr.Append('M');
+	const TUint32 fileSize = 54u + (TUint32)imgSize;
+	hdr.Append((TUint8)fileSize); hdr.Append((TUint8)(fileSize >> 8));
+	hdr.Append((TUint8)(fileSize >> 16)); hdr.Append((TUint8)(fileSize >> 24));
+	for (TInt i = 0; i < 4; i++) hdr.Append(0);
+	hdr.Append((TUint8)54); hdr.Append((TUint8)0); hdr.Append((TUint8)0); hdr.Append((TUint8)0);
+	const TUint32 dib = 40;
+	hdr.Append((TUint8)dib); hdr.Append(0); hdr.Append(0); hdr.Append(0);
+	hdr.Append((TUint8)w); hdr.Append((TUint8)(w >> 8)); hdr.Append((TUint8)(w >> 16)); hdr.Append((TUint8)(w >> 24));
+	hdr.Append((TUint8)h); hdr.Append((TUint8)(h >> 8)); hdr.Append((TUint8)(h >> 16)); hdr.Append((TUint8)(h >> 24));
+	hdr.Append(1); hdr.Append(0);
+	hdr.Append(32); hdr.Append(0);
+	hdr.Append(0); hdr.Append(0); hdr.Append(0); hdr.Append(0);
+	const TUint32 raw = (TUint32)imgSize;
+	hdr.Append((TUint8)raw); hdr.Append((TUint8)(raw >> 8)); hdr.Append((TUint8)(raw >> 16)); hdr.Append((TUint8)(raw >> 24));
+	const TUint32 ppm = 2835;
+	for (TInt i = 0; i < 2; i++)
+		{
+		hdr.Append((TUint8)ppm); hdr.Append((TUint8)(ppm >> 8)); hdr.Append((TUint8)(ppm >> 16)); hdr.Append((TUint8)(ppm >> 24));
+		}
+	for (TInt i = 0; i < 2; i++)
+		{
+		hdr.Append(0); hdr.Append(0); hdr.Append(0); hdr.Append(0);
+		}
+	iChannel.Write(hdr);
+
+	HBufC8* row = HBufC8::New(w * 4);
+	if (!row)
+		{
+		delete bmp;
+		delete sd;
+		ws.Close();
+		return KErrNoMemory;
+		}
+	for (TInt y = h - 1; y >= 0; y--)
+		{
+		row->Des().SetLength(w * 4);
+		TPtr8 p(row->Des());
+		bmp->GetScanLine(p, TPoint(0, y), w, EColor16MU);
+		iChannel.Write(row->Des());
+		}
+	delete row;
+	delete bmp;
+	delete sd;
+	ws.Close();
+	return KErrNone;
+	}
+
+TInt CServer::KeyCode(const TDesC8& aName) const
+	{
+	if (aName == _L8("up")) return EKeyUpArrow;
+	if (aName == _L8("down")) return EKeyDownArrow;
+	if (aName == _L8("left")) return EKeyLeftArrow;
+	if (aName == _L8("right")) return EKeyRightArrow;
+	if (aName == _L8("ok") || aName == _L8("select")) return EKeyDevice3;	// EKeyOK
+	if (aName == _L8("enter")) return EKeyEnter;
+	if (aName == _L8("back") || aName == _L8("backspace")) return EKeyBackspace;
+	if (aName == _L8("menu")) return EKeyMenu;
+	if (aName == _L8("lsk")) return EKeyDevice1;
+	if (aName == _L8("rsk")) return EKeyDevice2;
+	if (aName == _L8("call") || aName == _L8("yes")) return EKeyYes;
+	if (aName == _L8("end") || aName == _L8("no")) return EKeyNo;
+	if (aName == _L8("power")) return EKeyOff;
+	if (aName == _L8("volup")) return EKeyIncVolume;
+	if (aName == _L8("voldown")) return EKeyDecVolume;
+	if (aName.Length() == 1)
+		return aName[0];
+	return 0;
+	}
+
+void CServer::CmdKey(const CRequest& aReq)
+	{
+	TFileName keys;
+	if (aReq.Str("keys", keys) != KErrNone)
+		{
+		SendError(aReq, KErrArgument, "missing keys");
+		return;
+		}
+	RWsSession ws;
+	TInt r = ws.Connect();
+	if (r != KErrNone)
+		{
+		SendError(aReq, r, "window server not available");
+		return;
+		}
+	TInt delay = aReq.Int("delay_ms", 30);
+	if (delay < 0) delay = 0;
+	TInt sent = 0;
+	TLex l(keys);
+	while (!l.Eos())
+		{
+		TBuf<32> name;
+		while (!l.Eos() && l.Peek() != ',')
+			name.Append(l.Get());
+		if (!l.Eos()) l.Inc();
+		if (name.Length() == 0)
+			continue;
+		TBuf8<32> n8;
+		n8.Copy(name);
+		TInt code = KeyCode(n8);
+		if (code == 0)
+			continue;
+		TKeyEvent ev;
+		ev.iCode = code;
+		ev.iScanCode = 0;
+		ev.iModifiers = 0;
+		ev.iRepeats = 0;
+		ws.SimulateKeyEvent(ev);
+		ws.Flush();
+		User::After(delay * 1000);
+		sent++;
+		}
+	ws.Close();
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.KeyInt("sent", sent);
+	w.End();
+	}
+
+// ------------------------------------------------------------------------------------------------
+
+GLDEF_C TInt E32Main()
+	{
+	P("start %s", KVersion);
+	CrcInit();
+	CTrapCleanup* cleanup = CTrapCleanup::New();
+	TAny* mark = User::MarkCleanupStack();
+	CServer* s = new CServer;
+	TInt r = s ? s->Run() : KErrNoMemory;
+	P("exit %d", r);
+	User::UnMarkCleanupStack((TTrapHandler*)mark);
+	delete s;
+	delete cleanup;
+	return r;
+	}
+
+// Startup glue called from startup.s (same entry protocol as qembian's devagent).
+struct SDaThreadCreateInfo
+	{
+	TAny* iHandle;
+	TInt iType;
+	TThreadFunction iFunction;
+	TAny* iPtr;
+	};
+struct SStdEpocThreadCreateInfo;
+IMPORT_C TInt DaSetupThreadHeap(TBool, SStdEpocThreadCreateInfo&) asm("_ZN8UserHeap15SetupThreadHeapEiR24SStdEpocThreadCreateInfo");
+
+IMPORT_C void DaExceptionsGlobals(TAny* aThis) asm("_ZN23TCppRTExceptionsGlobalsC1Ev");
+
+extern "C" void DaRunThread(TBool aNotFirst, SDaThreadCreateInfo& aInfo)
+	{
+	TUint64 exceptionGlobals[64];
+	TInt r = DaSetupThreadHeap(aNotFirst, (SStdEpocThreadCreateInfo&)aInfo);
+	if (r == KErrNone)
+		{
+		DaExceptionsGlobals(exceptionGlobals);
+		if (aNotFirst)
+			r = (*aInfo.iFunction)(aInfo.iPtr);
+		else
+			{
+			User::InitProcess();
+			r = E32Main();
+			}
+		}
+	User::Exit(r);
+	}
+
+extern "C" void DaInvariant() { User::Invariant(); }
+extern "C" void DaHandleException(TAny* aInfo) { User::HandleException(aInfo); }
