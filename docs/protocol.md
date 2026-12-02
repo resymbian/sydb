@@ -10,6 +10,8 @@ phone -> host   {"id":1,"ok":true,"path":"E:\\","items":[{"name":"Games","type":
 ```
 
 * Requests are at most 8192 bytes including the newline.
+* Authentication is mandatory (see below): after connecting, the host calls `hello`, then `auth`.
+  Every other op before `auth` is answered with `code` = `-46` (`KErrPermissionDenied`).
 * Replies are ASCII: characters outside printable ASCII are `\uXXXX` escaped, so a reply line can be
   read as UTF-8 and JSON-decoded by any client.
 * Errors: `{"id":N,"ok":false,"error":"text","code":-X}` where `code` is the Symbian error (negative)
@@ -32,7 +34,38 @@ A reply line is at most 8192 bytes; `ls` of a very large directory is not chunke
 `crc32` is a string with a hex value (`"0x1a2b3c4d"`, standard zlib/IEEE CRC-32) so the sign of a
 32-bit integer never matters.
 
+## Authentication
+
+The phone keeps a shared token in `C:\\data\\sydbd.token` (64 hex chars, generated on first boot) or
+in the `token=` key of `C:\\data\\sydbd.ini`. The token itself never crosses the wire:
+
+```
+host -> phone   {"id":1,"op":"hello"}
+phone -> host   {"id":1,"ok":true,"ver":"0.1.0","transport":"tcp","auth":"required",
+                 "nonce":"9f2c..."}          (16 random bytes, hex)
+host -> phone   {"id":2,"op":"auth","proof":"<HMAC-SHA256(token, nonce) hex>"}
+phone -> host   {"id":2,"ok":true}
+```
+
+* `hello` starts a new session: it discards any previous authentication and issues a fresh nonce.
+* The key is the **raw bytes** of the token (hex-decoded), not its 64-character text.
+* A wrong proof answers `{"ok":false,"error":"bad token","code":-46}`, and the phone closes the
+  link after 5 failures on the same connection.
+* On the serial transport the phone also sends an unsolicited
+  `{"event":"hello","ver":...,"transport":"serial","auth":"required"}` line at start-up; clients
+  can ignore it and use the `hello` op, which is the supported way.
+* Generate the token on the host with `openssl rand -hex 16` if you prefer to set it yourself; write
+  it to `C:\\data\\sydbd.token` (or `token=` in the ini) before starting the server.
+
 ## Verbs
+
+### `hello`
+
+Starts a session and returns a nonce; see Authentication.
+
+### `auth`
+
+Proves knowledge of the token; see Authentication.
 
 ### `ping`
 
@@ -127,11 +160,21 @@ Configuration file on the phone: `C:\data\sydbd.ini`.
 ```ini
 transport=tcp
 port=5555
+token=<64 hex chars>        # optional; if set it wins over C:\data\sydbd.token
 # transport=serial
 # serial=1
+# selftest=5599             # loopback TCP self test at start-up, then exit (testing only)
 ```
 
-Command line overrides: `--tcp[=PORT]`, `--serial[=UNIT]`, `--port=PORT`.
+Command line overrides: `--tcp[=PORT]`, `--serial[=UNIT]`, `--port=PORT`, `--selftest[=PORT]`.
+
+## Loopback self test
+
+With `selftest=PORT` (or `--selftest=PORT`) the server binds `127.0.0.1:PORT`, connects to itself,
+and drives `hello`, `auth`, `ping`, `ls` and the unauthenticated gate through the accepted socket.
+Each step logs `SELFTEST <name> PASS|FAIL` and the process exits 0 (`SELFTEST PASSED`) or a non-zero
+Symbian error. It needs no network card, only the stack's loopback interface, so it is how the TCP
+transport is verified in qembian.
 
 ## Capabilities
 

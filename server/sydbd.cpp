@@ -20,6 +20,7 @@
 #include <w32std.h>
 #include <fbs.h>
 #include <hal.h>
+#include <random.h>
 #include <es_sock.h>
 #include <in_sock.h>
 
@@ -45,6 +46,206 @@ static void CrcInit()
 		gCrcTable[i] = c;
 		}
 	}
+// ------------------------------------------------------------------------------------------------
+// SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104): the auth proof, no extra library needed
+
+static const TUint32 KSha256K[64] = {
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+struct TSha256
+	{
+	TUint32 iH[8];
+	TUint8 iBuf[64];
+	TInt iBufLen;
+	TUint64 iBits;
+	};
+
+static inline TUint32 Ror32(TUint32 x, TInt n) { return (x >> n) | (x << (32 - n)); }
+
+static void Sha256Init(TSha256& s)
+	{
+	static const TUint32 h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+	                             0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+	Mem::Copy(s.iH, h, sizeof(h));
+	Mem::FillZ(s.iBuf, sizeof(s.iBuf));
+	s.iBufLen = 0;
+	s.iBits = 0;
+	}
+
+static void Sha256Block(TSha256& s, const TUint8* p)
+	{
+	TUint32 w[64];
+	for (TInt i = 0; i < 16; i++)
+		w[i] = ((TUint32)p[4*i] << 24) | ((TUint32)p[4*i+1] << 16) | ((TUint32)p[4*i+2] << 8) | p[4*i+3];
+	for (TInt i = 16; i < 64; i++)
+		{
+		TUint32 x = w[i-15], y = w[i-2];
+		w[i] = w[i-16] + (Ror32(x,7) ^ Ror32(x,18) ^ (x >> 3))
+		      + w[i-7] + (Ror32(y,17) ^ Ror32(y,19) ^ (y >> 10));
+		}
+	TUint32 a = s.iH[0], b = s.iH[1], c = s.iH[2], d = s.iH[3];
+	TUint32 e = s.iH[4], f = s.iH[5], g = s.iH[6], h = s.iH[7];
+	for (TInt i = 0; i < 64; i++)
+		{
+		TUint32 t1 = h + (Ror32(e,6) ^ Ror32(e,11) ^ Ror32(e,25)) + ((e & f) ^ (~e & g)) + KSha256K[i] + w[i];
+		TUint32 t2 = (Ror32(a,2) ^ Ror32(a,13) ^ Ror32(a,22)) + ((a & b) ^ (a & c) ^ (b & c));
+		h = g; g = f; f = e; e = d + t1;
+		d = c; c = b; b = a; a = t1 + t2;
+		}
+	s.iH[0] += a; s.iH[1] += b; s.iH[2] += c; s.iH[3] += d;
+	s.iH[4] += e; s.iH[5] += f; s.iH[6] += g; s.iH[7] += h;
+	}
+
+static void Sha256Update(TSha256& s, const TUint8* p, TInt aLen)
+	{
+	s.iBits += (TUint64)aLen * 8;
+	while (aLen > 0)
+		{
+		TInt n = 64 - s.iBufLen;
+		if (n > aLen)
+			n = aLen;
+		Mem::Copy(s.iBuf + s.iBufLen, p, n);
+		s.iBufLen += n;
+		p += n;
+		aLen -= n;
+		if (s.iBufLen == 64)
+			{
+			Sha256Block(s, s.iBuf);
+			s.iBufLen = 0;
+			}
+		}
+	}
+
+static void Sha256Final(TSha256& s, TUint8* aOut)
+	{
+	TUint64 bits = s.iBits;
+	s.iBuf[s.iBufLen++] = 0x80;
+	if (s.iBufLen > 56)
+		{
+		while (s.iBufLen < 64) s.iBuf[s.iBufLen++] = 0;
+		Sha256Block(s, s.iBuf);
+		s.iBufLen = 0;
+		}
+	while (s.iBufLen < 56) s.iBuf[s.iBufLen++] = 0;
+	for (TInt i = 7; i >= 0; i--)
+		s.iBuf[s.iBufLen++] = (TUint8)(bits >> (i * 8));
+	Sha256Block(s, s.iBuf);
+	for (TInt i = 0; i < 8; i++)
+		{
+		aOut[4*i]   = (TUint8)(s.iH[i] >> 24);
+		aOut[4*i+1] = (TUint8)(s.iH[i] >> 16);
+		aOut[4*i+2] = (TUint8)(s.iH[i] >> 8);
+		aOut[4*i+3] = (TUint8)s.iH[i];
+		}
+	Mem::FillZ(&s, sizeof(s));
+	}
+
+static void HmacSha256(const TDesC8& aKey, const TDesC8& aData, TUint8* aOut)
+	{
+	TUint8 k[64];
+	Mem::FillZ(k, sizeof(k));
+	if (aKey.Length() > 64)
+		{
+		TSha256 t;
+		Sha256Init(t);
+		Sha256Update(t, aKey.Ptr(), aKey.Length());
+		Sha256Final(t, k);
+		}
+	else
+		Mem::Copy(k, aKey.Ptr(), aKey.Length());
+	TUint8 ipad[64], opad[64], inner[32];
+	for (TInt i = 0; i < 64; i++)
+		{
+		ipad[i] = k[i] ^ 0x36;
+		opad[i] = k[i] ^ 0x5c;
+		}
+	TSha256 s;
+	Sha256Init(s);
+	Sha256Update(s, ipad, 64);
+	Sha256Update(s, aData.Ptr(), aData.Length());
+	Sha256Final(s, inner);
+	Sha256Init(s);
+	Sha256Update(s, opad, 64);
+	Sha256Update(s, inner, 32);
+	Sha256Final(s, aOut);
+	Mem::FillZ(k, sizeof(k));
+	Mem::FillZ(ipad, sizeof(ipad));
+	Mem::FillZ(opad, sizeof(opad));
+	}
+
+static TInt HexVal(TText c)
+	{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+	}
+
+static TInt HexToBin(const TDesC8& aIn, TDes8& aOut)
+	{
+	if (aIn.Length() == 0 || (aIn.Length() & 1))
+		return KErrArgument;
+	aOut.SetLength(0);
+	for (TInt i = 0; i < aIn.Length(); i += 2)
+		{
+		TInt hi = HexVal((TText)aIn[i]);
+		TInt lo = HexVal((TText)aIn[i + 1]);
+		if (hi < 0 || lo < 0)
+			return KErrArgument;
+		if (aOut.Length() >= aOut.MaxLength())
+			return KErrOverflow;
+		aOut.Append((TUint8)((hi << 4) | lo));
+		}
+	return KErrNone;
+	}
+
+static void BinToHex(const TDesC8& aIn, TDes8& aOut)
+	{
+	static const char hd[] = "0123456789abcdef";
+	aOut.SetLength(0);
+	for (TInt i = 0; i < aIn.Length(); i++)
+		{
+		if (aOut.Length() + 2 > aOut.MaxLength())
+			return;
+		aOut.Append((TUint8)hd[(aIn[i] >> 4) & 15]);
+		aOut.Append((TUint8)hd[aIn[i] & 15]);
+		}
+	}
+
+static TBool HexEqualCI(const TDesC8& a, const TDesC8& b)
+	{
+	if (a.Length() != b.Length() || a.Length() == 0)
+		return EFalse;
+	TUint8 diff = 0;
+	for (TInt i = 0; i < a.Length(); i++)
+		{
+		TText x = (TText)a[i], y = (TText)b[i];
+		if (x >= 'A' && x <= 'F') x = (TText)(x - 'A' + 'a');
+		if (y >= 'A' && y <= 'F') y = (TText)(y - 'A' + 'a');
+		diff |= (TUint8)(x ^ y);
+		}
+	return diff == 0;
+	}
+
+static TBool Has(const TDesC8& aHay, const char* aNeedle)
+	{
+	TPtrC8 n((const TUint8*)aNeedle);
+	return aHay.Find(n) >= 0;
+	}
+
+static void RandomBytes(TDes8& aOut)
+	{
+	aOut.SetLength(aOut.MaxLength());
+	TRandom::Random(aOut);
+	}
+
 static TUint32 Crc(TUint32 aCrc, const TUint8* aP, TInt aLen)
 	{
 	TUint32 c = ~aCrc;
@@ -203,7 +404,9 @@ void CSerialLink::Close() { iComm.Close(); }
 class CTcpLink : public MLink
 	{
 public:
+	CTcpLink() : iSockServOpen(EFalse), iListenOpen(EFalse), iConnOpen(EFalse) {}
 	TInt Open(TInt aPort);
+	TInt Connect(TUint aAddr, TInt aPort);	// client side, for the loopback self test
 	TInt Accept();			// blocks until a client connects
 	TInt Read(TUint8* aBuf, TInt aMax);
 	TInt Write(const TDesC8& aData);
@@ -239,6 +442,28 @@ TInt CTcpLink::Open(TInt aPort)
 	return KErrNone;
 	}
 
+TInt CTcpLink::Connect(TUint aAddr, TInt aPort)
+	{
+	TInt r = iSockServ.Connect();
+	P("selftest: sock server -> %d", r);
+	if (r != KErrNone)
+		return r;
+	iSockServOpen = ETrue;
+	r = iConn.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp);
+	P("selftest: client socket -> %d", r);
+	if (r != KErrNone)
+		return r;
+	iConnOpen = ETrue;
+	TInetAddr addr;
+	addr.SetAddress(aAddr);
+	addr.SetPort(aPort);
+	TRequestStatus s;
+	iConn.Connect(addr, s);
+	User::WaitForRequest(s);
+	P("selftest: connect -> %d", s.Int());
+	return s.Int();
+	}
+
 TInt CTcpLink::Accept()
 	{
 	if (iConnOpen)
@@ -246,7 +471,9 @@ TInt CTcpLink::Accept()
 		iConn.Close();
 		iConnOpen = EFalse;
 		}
-	TInt r = iConn.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp);
+	// Accept needs a blank socket, i.e. one opened with the argumentless RSocket::Open()
+	// (EAcceptTwice otherwise).
+	TInt r = iConn.Open(iSockServ);
 	if (r != KErrNone)
 		return r;
 	iConnOpen = ETrue;
@@ -255,6 +482,7 @@ TInt CTcpLink::Accept()
 	User::WaitForRequest(s);
 	if (s.Int() != KErrNone)
 		return s.Int();
+	iConnOpen = ETrue;
 	P("client connected");
 	iConn.SetOpt(KSOSendBuf, KSolInetIp, 16384);
 	iConn.SetOpt(KSORecvBuf, KSolInetIp, 16384);
@@ -803,12 +1031,19 @@ void CWriter::End()
 class CServer
 	{
 public:
-	CServer() : iLinkKind(0), iPort(5555), iUnit(1) {}
+	CServer() : iLinkKind(0), iPort(5555), iUnit(1), iSelfTest(0), iAuthed(EFalse), iAuthFails(0) {}
 	TInt Run();
 private:
 	TInt LoadConfig();
+	TInt EnsureToken();
+	void NewNonce();
+	void CmdHello(const CRequest& aReq);
+	void CmdAuth(const CRequest& aReq);
+	void ResetSession();
 	TInt ParseArgs(const TDesC& aCmdLine);
 	TInt OpenTransport();
+	TInt SelfTestTcp(TInt aPort);
+	TInt TestStep(CChannel& aClient, const TDesC8& aReqLine, TDes8& aReply);
 	void Serve();
 	void ServeLines();
 	TBool DoRequest(const CRequest& aReq);
@@ -828,6 +1063,13 @@ private:
 	TInt iLinkKind;		// 0 tcp, 1 serial
 	TInt iPort;
 	TInt iUnit;
+	TInt iSelfTest;		// tcp port for the loopback self test, 0 = off
+	TBuf8<128> iTokenHex;
+	TBuf8<32> iToken;		// raw token bytes
+	TBuf8<16> iNonce;
+	TBuf8<32> iNonceHex;
+	TBool iAuthed;
+	TInt iAuthFails;
 	};
 
 TInt CServer::LoadConfig()
@@ -861,8 +1103,103 @@ TInt CServer::LoadConfig()
 			iPort = v;
 		else if (key == _L8("serial") && lx.Val(v) == KErrNone)
 			iUnit = v;
+		else if (key == _L8("token"))
+			iTokenHex.Copy(val);
+		else if (key == _L8("selftest") && lx.Val(v) == KErrNone)
+			iSelfTest = v;
 		}
 	return KErrNone;
+	}
+
+TInt CServer::EnsureToken()
+	{
+	if (iTokenHex.Length() == 0)
+		{
+		RFile f;
+		TInt r = f.Open(iFs, _L("C:\\data\\sydbd.token"), EFileRead | EFileShareReadersOnly);
+		if (r == KErrNone)
+			{
+			TBuf8<256> d;
+			f.Read(d);
+			f.Close();
+			// trim whitespace
+			while (d.Length() > 0 && (d[d.Length() - 1] == '\r' || d[d.Length() - 1] == '\n' || d[d.Length() - 1] == ' '))
+				d.SetLength(d.Length() - 1);
+			iTokenHex.Copy(d);
+			}
+		}
+	TInt r = HexToBin(iTokenHex, iToken);
+	if (r == KErrNone && iToken.Length() >= 16)
+		{
+		P("token: using configured value");
+		return KErrNone;
+		}
+	// First boot: generate one and leave it where a file manager can show it.
+	iToken.SetLength(16);
+	RandomBytes(iToken);
+	BinToHex(iToken, iTokenHex);
+	RFile f;
+	r = f.Replace(iFs, _L("C:\\data\\sydbd.token"), EFileWrite | EFileShareAny);
+	if (r == KErrNone)
+		{
+		f.Write(iTokenHex);
+		f.Close();
+		}
+	P("token: generated C:\\data\\sydbd.token -> %d", r);
+	return r == KErrNone ? KErrNone : r;
+	}
+
+void CServer::NewNonce()
+	{
+	iNonce.SetLength(16);
+	RandomBytes(iNonce);
+	BinToHex(iNonce, iNonceHex);
+	}
+
+void CServer::ResetSession()
+	{
+	iAuthed = EFalse;
+	NewNonce();
+	}
+
+void CServer::CmdHello(const CRequest& aReq)
+	{
+	ResetSession();
+	CWriter w(iChannel);
+	w.Begin(aReq.Id());
+	w.KeyAscii("ver", KVersion);
+	w.KeyAscii("transport", iLinkKind ? "serial" : "tcp");
+	w.KeyAscii("auth", "required");
+	TBuf8<40> nz;
+	nz.Copy(iNonceHex);
+	nz.Append('\0');
+	w.KeyAscii("nonce", (const char*)nz.Ptr());
+	w.End();
+	}
+
+void CServer::CmdAuth(const CRequest& aReq)
+	{
+	TBuf8<96> proof;
+	TInt r = aReq.Str8("proof", proof);
+	TUint8 mac[32];
+	TBuf8<64> expected;
+	if (r == KErrNone)
+		{
+		HmacSha256(iToken, iNonce, mac);
+		TPtrC8 m(mac, 32);
+		BinToHex(m, expected);
+		}
+	if (r == KErrNone && HexEqualCI(proof, expected))
+		{
+		iAuthed = ETrue;
+		CWriter w(iChannel);
+		w.Begin(aReq.Id());
+		w.Raw(",\"auth\":\"ok\"");
+		w.End();
+		return;
+		}
+	iAuthFails++;
+	SendError(aReq, KErrPermissionDenied, "bad token");
 	}
 
 TInt CServer::ParseArgs(const TDesC& aCmdLine)
@@ -907,6 +1244,16 @@ TInt CServer::ParseArgs(const TDesC& aCmdLine)
 				if (x.Val(v) == KErrNone) iUnit = v;
 				}
 			}
+		else if (tok.Left(10) == _L("--selftest"))
+			{
+			iSelfTest = 5599;
+			if (tok.Length() > 11 && tok[10] == '=')
+				{
+				TLex x(tok.Mid(11));
+				TInt v;
+				if (x.Val(v) == KErrNone) iSelfTest = v;
+				}
+			}
 		else if (tok.Left(7) == _L("--port="))
 			{
 			TLex x(tok.Mid(7));
@@ -944,7 +1291,7 @@ TInt CServer::OpenTransport()
 		TBuf8<96> hello;
 		hello.Append(_L8("{\"event\":\"hello\",\"ver\":\""));
 		hello.Append(TPtrC8((const TUint8*)KVersion));
-		hello.Append(_L8("\",\"transport\":\"serial\"}\n"));
+		hello.Append(_L8("\",\"transport\":\"serial\",\"auth\":\"required\"}\n"));
 		TInt hw = iChannel.Write(hello);
 		P("hello write -> %d", hw);
 		return KErrNone;
@@ -969,6 +1316,21 @@ TInt CServer::Run()
 	if (r != KErrNone)
 		return r;
 	LoadConfig();
+	r = EnsureToken();
+	if (r != KErrNone)
+		{
+		P("no token: %d", r);
+		iFs.Close();
+		return r;
+		}
+	ResetSession();
+	if (iSelfTest)
+		{
+		r = SelfTestTcp(iSelfTest);
+		P("selftest exit %d", r);
+		iFs.Close();
+		return r;
+		}
 	TBuf<256> cmd;
 	User::CommandLine(cmd);
 	ParseArgs(cmd);
@@ -984,6 +1346,117 @@ TInt CServer::Run()
 	iChannel.SetLink(0);
 	iFs.Close();
 	return KErrNone;
+	}
+
+// Drives one request through the real socket path: the client sends, the server (same thread)
+// reads and answers, the client reads the reply.
+TInt CServer::TestStep(CChannel& aClient, const TDesC8& aReqLine, TDes8& aReply)
+	{
+	TInt r = aClient.Write(aReqLine);
+	if (r != KErrNone)
+		return r;
+	HBufC8* lb = HBufC8::New(KMaxLine);
+	if (!lb)
+		return KErrNoMemory;
+	TPtr8 line(const_cast<TUint8*>(lb->Ptr()), 0, KMaxLine);
+	r = iChannel.ReadLine(line);
+	if (r <= 0)
+		{
+		delete lb;
+		return r < 0 ? r : KErrEof;
+		}
+	CRequest req;
+	r = req.Parse(line);
+	if (r == KErrNone && !DoRequest(req))
+		r = KErrAbort;
+	delete lb;
+	if (r != KErrNone)
+		return r;
+	r = aClient.ReadLine(aReply);
+	return r > 0 ? KErrNone : (r < 0 ? r : KErrEof);
+	}
+
+TInt CServer::SelfTestTcp(TInt aPort)
+	{
+	CTcpLink* srv = new CTcpLink;
+	CTcpLink* cli = new CTcpLink;
+	if (!srv || !cli)
+		{
+		delete srv;
+		delete cli;
+		return KErrNoMemory;
+		}
+	TInt r = srv->Open(aPort);
+	if (r != KErrNone)
+		{
+		P("SELFTEST FAIL listen %d", r);
+		delete srv;
+		delete cli;
+		return r;
+		}
+	iChannel.SetLink(srv);
+	iChannel.Reset();
+	ResetSession();
+	r = cli->Connect(KInetAddrLoop, aPort);
+	if (r == KErrNone)
+		r = srv->Accept();
+	if (r != KErrNone)
+		{
+		P("SELFTEST FAIL loopback connect/accept %d", r);
+		delete cli;
+		iChannel.SetLink(0);		// drops and deletes srv
+		return r;
+		}
+	CChannel cc;
+	cc.SetLink(cli);
+
+	TBuf8<4096> reply;
+	TInt fails = 0;
+
+	// 1. hello hands out the nonce
+	r = TestStep(cc, TPtrC8((const TUint8*)"{\"id\":1,\"op\":\"hello\"}\n"), reply);
+	TBool ok = (r == KErrNone && Has(reply, "\"auth\":\"required\"") &&
+	            Has(reply, "\"nonce\":\""));
+	P("SELFTEST hello %s", ok ? "PASS" : "FAIL");
+	if (!ok) fails++;
+
+	// 2. auth with the right proof
+	TUint8 mac[32];
+	TBuf8<64> proofHex;
+	HmacSha256(iToken, iNonce, mac);
+	BinToHex(TPtrC8(mac, 32), proofHex);
+	TBuf8<256> areq;
+	areq.Append(_L8("{\"id\":2,\"op\":\"auth\",\"proof\":\""));
+	areq.Append(proofHex);
+	areq.Append(_L8("\"}\n"));
+	r = TestStep(cc, areq, reply);
+	ok = (r == KErrNone && iAuthed && Has(reply, "\"ok\":true"));
+	P("SELFTEST auth %s", ok ? "PASS" : "FAIL");
+	if (!ok) fails++;
+
+	// 3. a real request over the accepted socket
+	r = TestStep(cc, TPtrC8((const TUint8*)"{\"id\":3,\"op\":\"ping\"}\n"), reply);
+	ok = (r == KErrNone && Has(reply, "\"pong\":true"));
+	P("SELFTEST ping %s", ok ? "PASS" : "FAIL");
+	if (!ok) fails++;
+
+	// 4. and one that touches the file server
+	r = TestStep(cc, TPtrC8((const TUint8*)"{\"id\":4,\"op\":\"ls\",\"path\":\"C:\\\\\"}\n"), reply);
+	ok = (r == KErrNone && Has(reply, "\"items\":"));
+	P("SELFTEST ls %s", ok ? "PASS" : "FAIL");
+	if (!ok) fails++;
+
+	// 5. a new session starts unauthenticated
+	ResetSession();
+	r = TestStep(cc, TPtrC8((const TUint8*)"{\"id\":5,\"op\":\"ping\"}\n"), reply);
+	ok = (r == KErrNone && Has(reply, "\"ok\":false") && Has(reply, "-46"));
+	P("SELFTEST gate %s", ok ? "PASS" : "FAIL");
+	if (!ok) fails++;
+
+	P("SELFTEST %s (%d failures)", fails ? "FAILED" : "PASSED", fails);
+	cc.SetLink(0);			// drops and deletes cli
+	iChannel.SetLink(0);		// drops and deletes srv
+	return fails ? KErrGeneral : KErrNone;
 	}
 
 void CServer::Serve()
@@ -1004,6 +1477,7 @@ void CServer::Serve()
 			continue;
 			}
 		iChannel.Reset();
+		ResetSession();
 		ServeLines();
 		P("client gone");
 		}
@@ -1066,7 +1540,21 @@ TBool CServer::DoRequest(const CRequest& aReq)
 		SendError(aReq, KErrArgument, "missing op");
 		return ETrue;
 		}
-	P("op %d", (TInt)op.Length());
+	if (op == _L("hello"))
+		{
+		CmdHello(aReq);
+		return ETrue;
+		}
+	if (op == _L("auth"))
+		{
+		CmdAuth(aReq);
+		return iAuthFails < 5;		// stop answering a client that keeps guessing
+		}
+	if (!iAuthed)
+		{
+		SendError(aReq, KErrPermissionDenied, "authentication required");
+		return ETrue;
+		}
 	if (op == _L("ping")) CmdPing(aReq);
 	else if (op == _L("info")) CmdInfo(aReq);
 	else if (op == _L("ls")) CmdLs(aReq);

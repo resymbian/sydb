@@ -20,12 +20,14 @@ Verbs:
   key NAME...                inject key presses: up down left right ok lsk rsk 0-9 * # call end
 
 Examples:
-  sydb.py ping
+  sydb.py ping             # the token comes from --token, $SYDB_TOKEN or ~/.config/sydb/token
   sydb.py -t unix:../qembian/build/instances/sydbd-test/agent.sock screenshot /tmp/e51.bmp
   sydb.py -t tcp:192.168.1.50 ls 'E:\\'
   sydb.py push ./Snake.jar 'E:\\Snake.jar'
 """
 import argparse
+import hashlib
+import hmac
 import json
 import os
 import socket
@@ -34,6 +36,27 @@ import time
 import zlib
 
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
+DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")
+
+
+def load_token(explicit=None, token_file=None):
+    """--token, then $SYDB_TOKEN, then the token file (default ~/.config/sydb/token)."""
+    if explicit:
+        return explicit.strip()
+    env = os.environ.get("SYDB_TOKEN")
+    if env:
+        return env.strip()
+    path = token_file or DEFAULT_TOKEN_FILE
+    try:
+        with open(path) as f:
+            token = f.read().strip()
+    except OSError:
+        raise SystemExit(
+            "sydb: no token. Pass --token, set SYDB_TOKEN, or write the phone's "
+            "C:\\data\\sydbd.token value to %s" % path)
+    if not token:
+        raise SystemExit("sydb: token file %s is empty" % path)
+    return token
 
 
 class Link:
@@ -100,6 +123,21 @@ class Link:
             self._fill()
         data, self.buf = self.buf[:n], self.buf[n:]
         return data
+
+    def authenticate(self, token):
+        """hello -> HMAC-SHA256(token, nonce) -> auth; required before any other verb."""
+        hello = self.request("hello")
+        nonce_hex = hello.get("nonce")
+        if not hello.get("ok") or not nonce_hex:
+            raise SystemExit("sydb: phone did not offer authentication")
+        try:
+            key = bytes.fromhex(token)
+        except ValueError:
+            key = token.encode()
+        proof = hmac.new(key, bytes.fromhex(nonce_hex), hashlib.sha256).hexdigest()
+        rep = self.request("auth", proof=proof)
+        if not rep.get("ok"):
+            raise SystemExit("sydb: authentication rejected (wrong token?)")
 
     def request(self, op, **fields):
         req = {"id": self.next_id, "op": op}
@@ -230,12 +268,15 @@ def main(argv):
     ap.add_argument("-t", "--transport", default=DEFAULT_TRANSPORT,
                     help="tcp:HOST[:PORT] or unix:PATH (default %s)" % DEFAULT_TRANSPORT)
     ap.add_argument("--timeout", type=float, default=60.0)
+    ap.add_argument("--token", help="shared token from the phone (else $SYDB_TOKEN or a token file)")
+    ap.add_argument("--token-file", help="file holding the token (default ~/.config/sydb/token)")
     ap.add_argument("--json", action="store_true", help="print raw replies")
     ap.add_argument("verb", choices=sorted(VERBS))
     ap.add_argument("args", nargs=argparse.REMAINDER)
     a = ap.parse_args(argv)
     link = Link(a.transport, a.timeout)
     try:
+        link.authenticate(load_token(a.token, a.token_file))
         if a.json:
             rep = link.request(a.verb, **dict(zip(a.args[::2], a.args[1::2]))) if a.args else link.request(a.verb)
             print(json.dumps(rep, indent=2))

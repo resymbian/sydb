@@ -50,7 +50,7 @@ link="$NAME{000a0000}[${APPUID#0x}].exe"
   --default-symver --entry _E32Startup -u _E32Startup -soname "$link" \
   "$OBJ/startup.o" "$OBJ/$NAME.o" \
   "$LIBDIR/euser.dso" "$LIBDIR/efsrv.dso" "$LIBDIR/esock.dso" "$LIBDIR/insock.dso" \
-  "$LIBDIR/ws32.dso" "$LIBDIR/fbscli.dso" "$LIBDIR/hal.dso" \
+  "$LIBDIR/ws32.dso" "$LIBDIR/fbscli.dso" "$LIBDIR/hal.dso" "$LIBDIR/random.dso" \
   "$LIBDIR/scppnwdl.dso" "$LIBDIR/drtaeabi.dso" "$LIBDIR/dfpaeabi.dso" \
   "$LIBGCC" -Map "$OBJ/$NAME.map" -o "$OBJ/$NAME.elf"
 "$E2E" --elfinput="$OBJ/$NAME.elf" --output="$OUT/$NAME.exe" --targettype=EXE --linkas="$link" \
