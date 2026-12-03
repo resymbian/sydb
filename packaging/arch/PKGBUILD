@@ -1,0 +1,22 @@
+# Maintainer: resymbian <github@inled.es>
+# Build with ../build-arch.sh from the repository root; it copies this recipe
+# and the payload into a scratch directory and runs makepkg there.
+
+pkgname=sydb
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="adb-like control of a Symbian phone (host CLI)"
+arch=('any')
+url="https://github.com/resymbian/sydb"
+license=('MIT')
+depends=('python')
+options=('!strip')
+source=('sydb.py' 'SKILL.md' 'README.md' 'LICENSE')
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+    install -Dm755 "$srcdir/sydb.py" "$pkgdir/usr/bin/sydb"
+    install -Dm644 "$srcdir/SKILL.md" "$pkgdir/usr/share/sydb/skill/SKILL.md"
+    install -Dm644 "$srcdir/README.md" "$pkgdir/usr/share/doc/sydb/README.md"
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/sydb/LICENSE"
+}

@@ -17,7 +17,8 @@ phone -> host   {"id":1,"ok":true,"path":"E:\\","items":[{"name":"Games","type":
 * Errors: `{"id":N,"ok":false,"error":"text","code":-X}` where `code` is the Symbian error (negative)
   or `KErrArgument`/`KErrNotSupported` style value. The link stays usable after an error.
 * Paths are Symbian paths (`C:\data\file.txt`); `/` is accepted as a separator.
-* There is no authentication yet. Bind to a trusted network only.
+* Authentication is required and the channel is plaintext, so use a trusted LAN or a local socket;
+  do not expose port 5555 to the internet.
 
 ## Binary payloads
 

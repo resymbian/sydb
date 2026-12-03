@@ -1,0 +1,17 @@
+&EN
+#{"sydb"},(0xE0001DC0),0,1,0
+
+; S60 3.1 (Nokia E51) and S60 3.2. Without a product ID the installer warns
+; that the package does not match the phone.
+[0x102032BE],0,0,0,{"S60ProductID"}
+[0x102752AE],0,0,0,{"S60ProductID"}
+
+%{"Resymbian"}
+:"Resymbian"
+
+; The EXE is All-TCB (see docs/protocol.md). A self-signed SISX cannot grant
+; those capabilities on a stock phone, so installation requires the usual
+; installserver/Open4All patches of a jailbroken E51.
+"sydbd.exe" - "!:\sys\bin\sydbd.exe"
+"sydbd.ini" - "!:\data\sydbd.ini"
+"sydbd_startup.rsc" - "!:\private\101f875a\import\E0001DC0.rsc"

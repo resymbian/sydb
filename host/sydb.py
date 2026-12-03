@@ -18,6 +18,8 @@ Verbs:
   push LOCAL REMOTE [--mkdir] copy a file to the phone (CRC checked)
   screenshot [OUT.bmp]       screen capture (BMP, 32-bit)
   key NAME...                inject key presses: up down left right ok lsk rsk 0-9 * # call end
+  skill                      print the bundled AI-agent skill (offline)
+  help                       print this help
 
 Examples:
   sydb.py ping             # the token comes from --token, $SYDB_TOKEN or ~/.config/sydb/token
@@ -35,8 +37,72 @@ import sys
 import time
 import zlib
 
+__version__ = "0.1.0"
+
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")
+
+DESCRIPTION = "adb-like control of a Symbian phone running sydbd"
+
+EPILOG = """\
+verbs:
+  ping                        check that the phone answers
+  info                        server version, transport, HAL identity and screen
+  ls PATH                     list a directory (PATH defaults to C:\\)
+  pull REMOTE [LOCAL]         copy a phone file to the host (CRC-32 checked)
+  push LOCAL REMOTE [--mkdir] copy a host file to the phone (CRC-32 checked)
+  screenshot [OUT.bmp]        save a 32-bit BMP of the phone screen
+  key NAME...                 inject keys: up down left right ok lsk rsk 0-9 * # call end
+  skill                       print the bundled AI-agent skill and exit
+  help                        print this help and exit
+
+transports:
+  tcp:HOST[:PORT]             Wi-Fi link to a real phone (port 5555 by default)
+  unix:PATH                   byte socket, e.g. qembian's agent.sock
+  serial:PATH                 alias of unix:
+  pty:PATH / tty:PATH         pseudo-terminal or serial device
+
+examples:
+  sydb --token 0011... -t tcp:192.168.1.50 ping
+  sydb -t tcp:192.168.1.50 ls 'E:\\'
+  sydb -t tcp:192.168.1.50 push Snake.jar 'E:\\Snake.jar'
+  sydb -t tcp:192.168.1.50 pull 'C:\\data\\sydbd.token' sydbd.token
+  sydb -t tcp:192.168.1.50 screenshot e51.bmp
+  sydb -t tcp:192.168.1.50 key down down ok
+  sydb skill                  # output for an AI agent, no phone contact
+
+The token is read from --token, then $SYDB_TOKEN, then ~/.config/sydb/token.
+Global options must come before the verb. "sydb help" prints this text; a failing
+phone reply exits with status 1.
+"""
+
+# Where packages and checkouts put the agent skill. The first existing file wins.
+SKILL_CANDIDATES = (
+    os.environ.get("SYDB_SKILL"),
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "skills", "sydb", "SKILL.md"),
+    "/usr/share/sydb/skill/SKILL.md",
+    os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "share", "sydb", "skill", "SKILL.md"),
+    os.path.join(os.path.expanduser("~"), ".agents", "skills", "sydb", "SKILL.md"),
+    os.path.join(".agents", "skills", "sydb", "SKILL.md"),
+)
+
+
+def find_skill():
+    for path in SKILL_CANDIDATES:
+        if path and os.path.isfile(path):
+            return os.path.realpath(path)
+    return None
+
+
+def cmd_skill(args):
+    path = find_skill()
+    if not path:
+        raise SystemExit("sydb: bundled skill not found; reinstall the package or set SYDB_SKILL")
+    if args and args[0] == "path":
+        print(path)
+        return
+    with open(path) as f:
+        sys.stdout.write(f.read())
 
 
 def load_token(explicit=None, token_file=None):
@@ -264,17 +330,35 @@ VERBS = {
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="sydb", description="adb-like host for the sydb Symbian bridge")
+    ap = argparse.ArgumentParser(
+        prog="sydb", description=DESCRIPTION, epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version="sydb %s" % __version__,
+                    help="print the host CLI version and exit")
     ap.add_argument("-t", "--transport", default=DEFAULT_TRANSPORT,
-                    help="tcp:HOST[:PORT] or unix:PATH (default %s)" % DEFAULT_TRANSPORT)
-    ap.add_argument("--timeout", type=float, default=60.0)
-    ap.add_argument("--token", help="shared token from the phone (else $SYDB_TOKEN or a token file)")
+                    help="link to the phone: tcp:HOST[:PORT], unix:PATH, serial:PATH or pty:PATH "
+                         "(default %s)" % DEFAULT_TRANSPORT)
+    ap.add_argument("--timeout", type=float, default=60.0,
+                    help="socket timeout in seconds (default 60)")
+    ap.add_argument("--token", help="phone token (else $SYDB_TOKEN, then ~/.config/sydb/token)")
     ap.add_argument("--token-file", help="file holding the token (default ~/.config/sydb/token)")
-    ap.add_argument("--json", action="store_true", help="print raw replies")
-    ap.add_argument("verb", choices=sorted(VERBS))
-    ap.add_argument("args", nargs=argparse.REMAINDER)
+    ap.add_argument("--json", action="store_true", help="print the phone's raw JSON reply")
+    ap.add_argument("verb", metavar="VERB", choices=sorted(VERBS) + ["skill", "help"],
+                    help="action to run (see the list below)")
+    ap.add_argument("args", nargs=argparse.REMAINDER, help="arguments for the verb")
     a = ap.parse_args(argv)
-    link = Link(a.transport, a.timeout)
+    if a.verb == "help":
+        ap.print_help()
+        return 0
+    if a.verb == "skill":
+        cmd_skill(a.args)
+        return 0
+    if a.verb not in VERBS:
+        raise SystemExit("sydb: unknown verb %r" % a.verb)
+    try:
+        link = Link(a.transport, a.timeout)
+    except OSError as e:
+        raise SystemExit("sydb: cannot connect to %s: %s" % (a.transport, e))
     try:
         link.authenticate(load_token(a.token, a.token_file))
         if a.json:
@@ -282,9 +366,12 @@ def main(argv):
             print(json.dumps(rep, indent=2))
         else:
             VERBS[a.verb](link, a.args)
+    except (OSError, RuntimeError) as e:
+        raise SystemExit("sydb: %s" % e)
     finally:
         link.close()
+    return 0
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))

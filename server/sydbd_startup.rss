@@ -1,0 +1,18 @@
+// Autostart registration for S60 3rd Edition.
+//
+// The installer reads STARTUP_ITEM_INFO files from \private\101f875a\import and
+// turns them into a Starter record, so the server is running after a reboot
+// without an icon or a GUI. The file is installed as E0001DC0.rsc, the same
+// value as the EXE's UID3/SID.
+//
+// rcomp's default UID (0x101F4A6B, UID2 0) is exactly the startup-item UID,
+// so the file intentionally has no UID statement: adding one made the native
+// rcomp build abort.
+
+#include <startupitem.rh>
+
+RESOURCE STARTUP_ITEM_INFO r_startup_item
+    {
+    executable_name = "C:\\sys\\bin\\sydbd.exe";
+    recovery = EStartupItemExPolicyNone;
+    }

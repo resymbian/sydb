@@ -8,7 +8,7 @@ emulator required, and it targets real S60 3rd Edition hardware (Nokia E51 first
 
 ## Status
 
-Milestone **M0**:
+Version **0.1.0** is the first installable milestone:
 
 * native server for Symbian 9.2 (S60 3rd FP1), built with the S60 SDK and GCC symbianelf
 * transports: TCP listener (physical phone) and `RBusDevComm` serial unit 1 (qembian's virtual E51)
@@ -16,38 +16,121 @@ Milestone **M0**:
   `screenshot` (BMP), `key` (key injection)
 * mandatory authentication: a per-phone token, HMAC-SHA256 challenge/response with a fresh nonce
   per session (no token on the wire)
-* host CLI with `tcp:`, `unix:` and `pty:`/`tty:` transports
+* host CLI with `tcp:`, `unix:` and `pty:`/`tty:` transports, English `--help`/`--version`
+  and a bundled skill for AI agents (`sydb skill`)
+* signed SISX with the server, a default `C:\data\sydbd.ini` and a startup-list registration, so
+  it starts after a reboot without an icon or a GUI
+* `deb`, `rpm` and Arch packages for the host CLI
 * all of the above exercised on qembian's virtual E51 (`ping`, `info`, `ls`, `push` + `pull` with
   CRC match, `screenshot` of 240x320x32 BMP, `key`), plus a loopback TCP self test that runs the
   real socket path (`listen`/`connect`/`accept`/send/recv) on the phone
 
-Still to come: installable SIS + autostart, authentication, `text`/character input, `rm`/`mkdir`,
-process/app listing, sync mode.
+Still to come: rate limiting of authentication across reconnects, `text`/character input,
+`rm`/`mkdir`, process/app listing, sync mode.
+
+## Install
+
+Download the assets of the [latest release](https://github.com/resymbian/sydb/releases).
+The SISX is the phone side; the other three are the host CLI for your Linux distribution.
+
+### Phone (SISX)
+
+The package installs `C:\sys\bin\sydbd.exe`, a default `C:\data\sydbd.ini` (`transport=tcp`,
+port `5555`) and `C:\private\101f875a\import\E0001DC0.rsc`, the S60 startup-list record that
+starts the server at boot.
+
+1. Copy `sydb-0.1.0.sisx` to the phone and open it from the File Manager.
+2. Reboot. On the first start the server generates a token in `C:\data\sydbd.token`.
+3. Read that file (64 hex characters) with a file manager and give it to the host.
+
+```sh
+mkdir -p ~/.config/sydb
+printf '%s\n' '<64 hex chars from C:\data\sydbd.token>' > ~/.config/sydb/token
+chmod 600 ~/.config/sydb/token
+```
+
+The package is self-signed, and the EXE is All-TCB, so installation needs the usual
+installserver/Open4All patches of a jailbroken E51 (the same requirement as the other resymbian
+apps). The server listens on the phone's Wi-Fi interface; the phone does not need Nokia PC Suite.
+
+### Host (Linux)
+
+**Debian / Ubuntu / Mint**
+
+```sh
+sudo apt install ./sydb_0.1.0_all.deb
+```
+
+**Fedora / RHEL / openSUSE (RPM)**
+
+```sh
+sudo dnf install ./sydb-0.1.0-1.fc45.noarch.rpm
+```
+
+**Arch Linux / Manjaro**
+
+```sh
+sudo pacman -U sydb-0.1.0-1-any.pkg.tar.zst
+```
+
+All three install the same `/usr/bin/sydb`, the skill at
+`/usr/share/sydb/skill/SKILL.md` and the MIT licence. Only Python 3 is required, and no third-party
+Python module is used.
 
 ## Quick start
 
 ```sh
-# 1. build the phone-side EXE
+sydb --version
+sydb --help
+sydb -t tcp:192.168.1.50 ping
+sydb -t tcp:192.168.1.50 info
+sydb -t tcp:192.168.1.50 ls 'E:\'
+sydb -t tcp:192.168.1.50 push Snake.jar 'E:\Snake.jar'
+sydb -t tcp:192.168.1.50 pull 'C:\data\sydbd.token' sydbd.token
+sydb -t tcp:192.168.1.50 screenshot e51.bmp
+sydb -t tcp:192.168.1.50 key down down ok
+```
+
+Global options (`-t`, `--token`, `--token-file`, `--json`, `--timeout`) go before the verb.
+Use `sydb help` for the full English help, or run the checkout directly with
+`python3 host/sydb.py`.
+
+## AI-agent skill
+
+The CLI ships a skill that tells an agent the transport, token, path, output and safety rules for
+this tool, so it does not have to guess the protocol:
+
+```sh
+sydb skill          # the markdown skill, no phone contact
+sydb skill path     # /usr/share/sydb/skill/SKILL.md, or the checkout path
+```
+
+Install it into an agent's skills directory when the agent supports the common layout:
+
+```sh
+install -Dm644 "$(sydb skill path)" ~/.agents/skills/sydb/SKILL.md
+```
+
+Every release includes the same file as `SKILL.md`, and the source lives at
+[`skills/sydb/SKILL.md`](skills/sydb/SKILL.md).
+
+## Build the packages
+
+```sh
+# host CLI: .deb, .rpm and the Arch package
+sh packaging/build-all.sh
+
+# phone SISX (needs the S60 3rd FP1 SDK and makesis/signsis/rcomp)
 S60SDK=/path/to/S60_3rd_FP1/Epoc32 \
 GCC14=/opt/symbianelf/bin/arm-none-symbianelf \
 ELF2E32=/opt/elf2e32/bin/elf2e32_next \
 server/build.sh
-
-# 2. put sydbd.exe on the phone as C:\sys\bin\devagent.exe (see the qembian test below) or install
-#    a SIS that runs it, and make sure C:\data\sydbd.ini says transport=tcp.
-
-# 3. read the phone's token (C:\data\sydbd.token) into a file; the CLI finds it here by default
-mkdir -p ~/.config/sydb && cat > ~/.config/sydb/token <<'EOF'
-<the 64 hex chars from C:\data\sydbd.token>
-EOF
-
-# 4. from the host
-python3 host/sydb.py -t tcp:192.168.1.50 ping
-python3 host/sydb.py -t tcp:192.168.1.50 ls 'E:\'
-python3 host/sydb.py -t tcp:192.168.1.50 push Snake.jar 'E:\Snake.jar'
-python3 host/sydb.py -t tcp:192.168.1.50 screenshot e51.bmp
-python3 host/sydb.py -t tcp:192.168.1.50 key down down ok
+server/package.sh
 ```
+
+`packaging/build-rpm.sh` uses a local `rpmbuild` when available and otherwise a throw-away Fedora
+container. `server/package.sh` signs with a fresh development certificate unless
+`server/dev.key`/`server/dev.cer` exist.
 
 ## Authentication
 
