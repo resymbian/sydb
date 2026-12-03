@@ -8,7 +8,7 @@ emulator required, and it targets real S60 3rd Edition hardware (Nokia E51 first
 
 ## Status
 
-Version **0.1.0** is the first installable milestone:
+Version **0.2.0** is the first installable milestone:
 
 * native server for Symbian 9.2 (S60 3rd FP1), built with the S60 SDK and GCC symbianelf
 * transports: TCP listener (physical phone) and `RBusDevComm` serial unit 1 (qembian's virtual E51)
@@ -16,6 +16,9 @@ Version **0.1.0** is the first installable milestone:
   `screenshot` (BMP), `key` (key injection)
 * mandatory authentication: a per-phone token, HMAC-SHA256 challenge/response with a fresh nonce
   per session (no token on the wire)
+* mandatory **on-phone confirmation**: every TCP client makes the phone show a Yes/No dialog, and
+  the connection is refused unless the person holding it presses Yes; serial authorises the cable
+  once when the daemon starts. If the dialog cannot be shown, there is no connection at all
 * host CLI with `tcp:`, `unix:` and `pty:`/`tty:` transports, English `--help`/`--version`
   and a bundled skill for AI agents (`sydb skill`)
 * signed SISX with the server, a default `C:\data\sydbd.ini` and a startup-list registration, so
@@ -39,7 +42,7 @@ The package installs `C:\sys\bin\sydbd.exe`, a default `C:\data\sydbd.ini` (`tra
 port `5555`) and `C:\private\101f875a\import\E0001DC0.rsc`, the S60 startup-list record that
 starts the server at boot.
 
-1. Copy `sydb-0.1.0.sisx` to the phone and open it from the File Manager.
+1. Copy `sydb-0.2.0.sisx` to the phone and open it from the File Manager.
 2. Reboot. On the first start the server generates a token in `C:\data\sydbd.token`.
 3. Read that file (64 hex characters) with a file manager and give it to the host.
 
@@ -58,19 +61,19 @@ apps). The server listens on the phone's Wi-Fi interface; the phone does not nee
 **Debian / Ubuntu / Mint**
 
 ```sh
-sudo apt install ./sydb_0.1.0_all.deb
+sudo apt install ./sydb_0.2.0_all.deb
 ```
 
 **Fedora / RHEL / openSUSE (RPM)**
 
 ```sh
-sudo dnf install ./sydb-0.1.0-1.noarch.rpm
+sudo dnf install ./sydb-0.2.0-1.noarch.rpm
 ```
 
 **Arch Linux / Manjaro**
 
 ```sh
-sudo pacman -U sydb-0.1.0-1-any.pkg.tar.zst
+sudo pacman -U sydb-0.2.0-1-any.pkg.tar.zst
 ```
 
 All three install the same `/usr/bin/sydb`, the skill at
@@ -140,9 +143,19 @@ server/package.sh            # needs makesis/signsis/rcomp and a preprocessor
 native tool is missing. `server/package.sh` signs with a fresh development certificate unless
 `server/dev.key`/`server/dev.cer` exist.
 
-## Authentication
+## Authentication and connection confirmation
 
-Every session starts with `hello`, which returns a fresh 16-byte nonce, and then `auth`, whose proof
+There are two gates, and both are mandatory. First, the phone asks the person holding it whether to
+allow the connection: a system Yes/No dialog naming the remote address (or `the serial cable`). A TCP
+listener shows it for **every accepted client**; the serial transport shows it once when the daemon
+starts. Pressing No, dismissing the dialog, or being unable to show it (for example, if the notifier
+is not available) closes the link or exits the daemon. There is no configuration switch to skip it.
+
+Because the dialog waits for a human, the first request can take as long as the user needs; the CLI's
+`--timeout` (60 seconds by default) covers the wait as well as the request. If a command times out on
+a new connection, check that the phone is showing the confirmation prompt.
+
+After that, every session starts with `hello`, which returns a fresh 16-byte nonce, and then `auth`, whose proof
 is `HMAC-SHA256(token, nonce)`. No password or token crosses the wire, and a captured proof is useless
 on the next session. The token lives on the phone in `C:\data\sydbd.token` (64 hex chars, generated on
 first boot) or as `token=` in `C:\data\sydbd.ini`; you set it either way before first use if you want
@@ -198,7 +211,7 @@ EXE and the token, not for the protocol.
 ## Capabilities and security
 
 The reference build is All-TCB, which is only acceptable for a hacked/dev phone. `docs/protocol.md`
-lists the capabilities a signed build needs. Authentication is mandatory (see above), but the channel
+lists the capabilities a signed build needs. Authentication and the on-phone confirmation are mandatory (see above), but the channel
 is plaintext: someone on the path can see file contents, and the token file itself is readable by
 anything with `AllFiles`. Keep it on a trusted network, and do not expose port 5555 to the internet.
 

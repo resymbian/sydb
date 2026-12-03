@@ -23,11 +23,37 @@
 #include <random.h>
 #include <es_sock.h>
 #include <in_sock.h>
+// Avkon's global confirmation query, declared directly instead of including
+// <aknglobalconfirmationquery.h>: that header pulls in the whole query-dialog
+// implementation, which needs C++ exceptions that the GCCE 3.4.3 runtime here
+// does not ship. Only these symbols are used; their names and the enum type
+// match the S60 3rd FP1 ABI.
+class CAknQueryDialog
+	{
+public:
+	enum TTone { ENoTone = 0 };
+	};
+
+class CAknGlobalConfirmationQuery
+	{
+public:
+	IMPORT_C static CAknGlobalConfirmationQuery* NewL();
+	IMPORT_C static CAknGlobalConfirmationQuery* NewLC();
+	IMPORT_C ~CAknGlobalConfirmationQuery();
+	IMPORT_C void ShowConfirmationQueryL(TRequestStatus& aStatus,
+			const TDesC& aPrompt, TInt aSoftkeys, TInt aAnimation,
+			const TDesC& aImageFile, TInt aImageId, TInt aImageMaskId,
+			CAknQueryDialog::TTone aTone, TBool aDismissWithAllKeys);
+	IMPORT_C void CancelConfirmationQuery();
+	};
+
+static const TInt KSoftkeysYesNo = 0x8cc0024;	// R_AVKON_SOFTKEYS_YES_NO
+static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.1.0";
+static const char KVersion[] = "0.2.0";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -408,6 +434,8 @@ public:
 	TInt Open(TInt aPort);
 	TInt Connect(TUint aAddr, TInt aPort);	// client side, for the loopback self test
 	TInt Accept();			// blocks until a client connects
+	TInt PeerName(TInetAddr& aAddr);
+	void DropClient();
 	TInt Read(TUint8* aBuf, TInt aMax);
 	TInt Write(const TDesC8& aData);
 	void Close();
@@ -487,6 +515,23 @@ TInt CTcpLink::Accept()
 	iConn.SetOpt(KSOSendBuf, KSolInetIp, 16384);
 	iConn.SetOpt(KSORecvBuf, KSolInetIp, 16384);
 	return KErrNone;
+	}
+
+TInt CTcpLink::PeerName(TInetAddr& aAddr)
+	{
+	if (!iConnOpen)
+		return KErrNotReady;
+	iConn.RemoteName(aAddr);
+	return KErrNone;
+	}
+
+void CTcpLink::DropClient()
+	{
+	if (iConnOpen)
+		{
+		iConn.Close();
+		iConnOpen = EFalse;
+		}
 	}
 
 TInt CTcpLink::Read(TUint8* aBuf, TInt aMax)
@@ -1036,6 +1081,7 @@ public:
 private:
 	TInt LoadConfig();
 	TInt EnsureToken();
+	TBool ConfirmConnection(const TDesC& aPeer);
 	void NewNonce();
 	void CmdHello(const CRequest& aReq);
 	void CmdAuth(const CRequest& aReq);
@@ -1070,6 +1116,7 @@ private:
 	TBuf8<32> iNonceHex;
 	TBool iAuthed;
 	TInt iAuthFails;
+	TBuf<160> iConfirmText;	// kept alive while the global query dialog is open
 	};
 
 TInt CServer::LoadConfig()
@@ -1147,6 +1194,39 @@ TInt CServer::EnsureToken()
 		}
 	P("token: generated C:\\data\\sydbd.token -> %d", r);
 	return r == KErrNone ? KErrNone : r;
+	}
+
+// Every link is authorised by the person holding the phone, before any byte of
+// the protocol is answered. If the notifier cannot show the dialog, the
+// connection is denied: there is no silent path into the device.
+TBool CServer::ConfirmConnection(const TDesC& aPeer)
+	{
+	// Avkon's NewL leaves only when it cannot allocate the query object. The
+	// GCCE runtime here has no C++ exception handling (and euser exports no
+	// TTrap::Trap), so this call is deliberately not wrapped in a trap: a
+	// failure must never turn into a silently authorised connection.
+	CAknGlobalConfirmationQuery* query = CAknGlobalConfirmationQuery::NewL();
+	if (!query)
+		{
+		P("confirm: cannot create query");
+		return EFalse;
+		}
+
+	iConfirmText.Zero();
+	iConfirmText.Append(_L("Allow sydb connection from "));
+	const TInt room = iConfirmText.MaxLength() - iConfirmText.Length() - 1;
+	if (room > 0)
+		iConfirmText.Append(aPeer.Left(room));
+	iConfirmText.Append('?');
+
+	TRequestStatus status;
+	query->ShowConfirmationQueryL(status, iConfirmText, KSoftkeysYesNo, 0,
+			KNullDesC, 0, 0, CAknQueryDialog::ENoTone, EFalse);
+	User::WaitForRequest(status);
+	const TBool allowed = (status.Int() == KSoftkeyYes);
+	P("confirm: %d -> %s", status.Int(), allowed ? "yes" : "no");
+	delete query;
+	return allowed;
 	}
 
 void CServer::NewNonce()
@@ -1286,6 +1366,15 @@ TInt CServer::OpenTransport()
 			return r;
 			}
 		iChannel.SetLink(s);
+		// The cable is one physical link, so it is authorised once when the
+		// daemon starts. TCP authorises every accepted client separately.
+		TBuf<64> serialPeer(_L("the serial cable"));
+		if (!ConfirmConnection(serialPeer))
+			{
+			P("serial connection denied");
+			iChannel.SetLink(0);
+			return KErrAccessDenied;
+			}
 		// A greeting on the wire also tells qembian's serial chardev that the UART is alive;
 		// the host skips replies whose id it did not ask for.
 		TBuf8<96> hello;
@@ -1478,6 +1567,23 @@ void CServer::Serve()
 			}
 		iChannel.Reset();
 		ResetSession();
+		TInetAddr peer;
+		TBuf<64> peerText;
+		if (t->PeerName(peer) == KErrNone)
+			{
+			TUint32 ip = peer.Address();
+			peerText.Format(_L("%d.%d.%d.%d"), (TInt)((ip >> 24) & 0xff),
+					(TInt)((ip >> 16) & 0xff), (TInt)((ip >> 8) & 0xff),
+					(TInt)(ip & 0xff));
+			}
+		else
+			peerText = _L("an unknown client");
+		if (!ConfirmConnection(peerText))
+			{
+			t->DropClient();
+			P("client denied");
+			continue;
+			}
 		ServeLines();
 		P("client gone");
 		}

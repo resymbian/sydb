@@ -28,7 +28,13 @@ unless the CLI lacks a verb you need.
    phone's token (`C:\data\sydbd.token`). Do not try empty tokens or brute
    force: five bad proofs close the connection and repeat attempts are useless.
 
-4. Global options (`-t`, `--token`, `--token-file`, `--json`, `--timeout`)
+4. A human on the phone must approve **every** connection. When the socket
+   opens, the phone shows a Yes/No dialog naming the remote address (or "the
+   serial cable"); the CLI waits until someone presses Yes. Tell the user to
+   look at the phone and confirm. If a command times out on a new connection,
+   the prompt is probably still on screen; do not retry in a loop.
+
+5. Global options (`-t`, `--token`, `--token-file`, `--json`, `--timeout`)
    must come **before** the verb.
 
 ## Commands
@@ -107,7 +113,8 @@ Valid key names: `up`, `down`, `left`, `right`, `ok`, `lsk`, `rsk`, `0`-`9`,
 | --- | --- |
 | `no token` | set `--token`/`$SYDB_TOKEN`/`~/.config/sydb/token`; ask the user |
 | `authentication rejected` | wrong token; stop and ask, do not retry blindly |
-| `connection refused` | server not running, or wrong host/port; ask the user to start it |
+| `connection refused` | server not running, wrong host/port, or the user pressed No on the phone |
+| first command times out | the phone is waiting for the user to allow the connection |
 | `phone closed the link` | phone rebooted or lost Wi-Fi; run `ping` again |
 | `not found (code -1)` | quote the path again; check `ls` of its parent |
 | `permission denied (code -46)` | phone-side capability or path is private; ask the user |

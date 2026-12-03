@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           sydb
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        adb-like control of a Symbian phone (host CLI)
 License:        MIT
@@ -40,5 +40,8 @@ install -Dm644 %{SOURCE3} %{buildroot}%{_licensedir}/sydb/LICENSE
 %{_licensedir}/sydb/LICENSE
 
 %changelog
+* Thu Dec 03 2026 resymbian <github@inled.es> - 0.2.0-1
+- Require an on-phone Yes/No dialog before every connection.
+
 * Thu Dec 03 2026 resymbian <github@inled.es> - 0.1.0-1
 - First package: host CLI with token authentication and the agent skill.

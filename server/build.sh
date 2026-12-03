@@ -24,7 +24,7 @@ CXXFLAGS=(
   -nostdinc -fno-exceptions -fno-rtti -fshort-wchar
   -fno-strict-aliasing -fno-builtin
   -D__SYMBIAN32__ -D__EPOC32__ -D__MARM__ -D__MARM_ARMV5__ -D__EABI__ -D__GCCE__
-  -D__EXE__ -D_UNICODE -D__SUPPORT_CPP_EXCEPTIONS__ -DNDEBUG -D_UREL
+  -D__EXE__ -D_UNICODE -DNDEBUG -D_UREL
   -D__PRODUCT_INCLUDE__="\"$SDK/include/variant/symbian_os_v9.2.hrh\""
   -include "$OBJ/gcce_fixed.h"
   -I"$SDK/include" -I"$SDK/include/variant" -I"$SDK/include/gcce"
@@ -57,6 +57,7 @@ link="$NAME{000a0000}[${APPUID#0x}].exe"
   "$OBJ/startup.o" "$OBJ/$NAME.o" \
   "$LIBDIR/euser.dso" "$LIBDIR/efsrv.dso" "$LIBDIR/esock.dso" "$LIBDIR/insock.dso" \
   "$LIBDIR/ws32.dso" "$LIBDIR/fbscli.dso" "$LIBDIR/hal.dso" "$LIBDIR/random.dso" \
+  "$LIBDIR/aknnotify.dso" \
   "$LIBDIR/scppnwdl.dso" "$LIBDIR/drtaeabi.dso" "$LIBDIR/dfpaeabi.dso" \
   "$LIBGCC" -Map "$OBJ/$NAME.map" -o "$OBJ/$NAME.elf"
 "$E2E" --elfinput="$OBJ/$NAME.elf" --output="$OUT/$NAME.exe" --targettype=EXE --linkas="$link" \

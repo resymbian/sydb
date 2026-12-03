@@ -10,6 +10,10 @@ phone -> host   {"id":1,"ok":true,"path":"E:\\","items":[{"name":"Games","type":
 ```
 
 * Requests are at most 8192 bytes including the newline.
+* A human on the phone must authorise the connection before the server answers the first `hello`:
+  the phone shows a global Yes/No dialog naming the remote address (TCP, once per accepted client)
+  or `the serial cable` (serial, once at daemon start). No dialog, no connection: a refused or
+  unavailable prompt closes the link.
 * Authentication is mandatory (see below): after connecting, the host calls `hello`, then `auth`.
   Every other op before `auth` is answered with `code` = `-46` (`KErrPermissionDenied`).
 * Replies are ASCII: characters outside printable ASCII are `\uXXXX` escaped, so a reply line can be
@@ -42,7 +46,7 @@ in the `token=` key of `C:\\data\\sydbd.ini`. The token itself never crosses the
 
 ```
 host -> phone   {"id":1,"op":"hello"}
-phone -> host   {"id":1,"ok":true,"ver":"0.1.0","transport":"tcp","auth":"required",
+phone -> host   {"id":1,"ok":true,"ver":"0.2.0","transport":"tcp","auth":"required",
                  "nonce":"9f2c..."}          (16 random bytes, hex)
 host -> phone   {"id":2,"op":"auth","proof":"<HMAC-SHA256(token, nonce) hex>"}
 phone -> host   {"id":2,"ok":true}
@@ -72,14 +76,14 @@ Proves knowledge of the token; see Authentication.
 
 ```json
 {"id":1,"op":"ping"}
-{"id":1,"ok":true,"pong":true,"ver":"0.1.0","uptime_ms":123456}
+{"id":1,"ok":true,"pong":true,"ver":"0.2.0","uptime_ms":123456}
 ```
 
 ### `info`
 
 ```json
 {"id":2,"op":"info"}
-{"id":2,"ok":true,"ver":"0.1.0","transport":"serial","uptime_ms":123456,
+{"id":2,"ok":true,"ver":"0.2.0","transport":"serial","uptime_ms":123456,
  "manufacturer":2,"model":...,"sw_version":...,
  "screen":{"w":240,"h":320,"mode":14}}
 ```

@@ -3,7 +3,7 @@
 # and the payload into a scratch directory and runs makepkg there.
 
 pkgname=sydb
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="adb-like control of a Symbian phone (host CLI)"
 arch=('any')
