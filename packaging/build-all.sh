@@ -10,5 +10,11 @@ sh "$ROOT/packaging/build-arch.sh"
 sh "$ROOT/packaging/build-rpm.sh"
 
 cd "$ROOT/dist"
-sha256sum sydb-*.sisx sydb_*.deb sydb-*.rpm sydb-*.pkg.tar.* > SHA256SUMS
-cat SHA256SUMS
+set --
+for f in sydb-*.sisx sydb_*.deb sydb-*.rpm sydb-*.pkg.tar.*; do
+    [ -e "$f" ] && set -- "$@" "$f"
+done
+if [ "$#" -gt 0 ]; then
+    sha256sum "$@" > SHA256SUMS
+    cat SHA256SUMS
+fi

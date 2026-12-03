@@ -42,4 +42,7 @@ rpmbuild --define "_topdir $TOP" -bb "$TOP/SPECS/sydb.spec" >/dev/null
 
 mkdir -p "$OUT"
 find "$TOP/RPMS" -name '*.rpm' -exec cp {} "$OUT/" \;
+# The container may run as root; hand the files back with the mount's owner so
+# a later job on the runner can write next to them.
+chown --reference="$OUT" "$OUT"/*.rpm 2>/dev/null || true
 ls -l "$OUT"/*.noarch.rpm

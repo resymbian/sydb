@@ -14,8 +14,10 @@ if ! command -v makepkg >/dev/null 2>&1; then
         docker run --rm -v "$ROOT:/src:ro,z" -v "$OUT:/out:z" archlinux:latest sh -c \
             'pacman -Sy --noconfirm --needed base-devel python >/dev/null &&
              useradd -m builder &&
-             cp -a /src /work && chown -R builder /work /out &&
-             su builder -c "OUT=/out sh /work/packaging/build-arch.sh"'
+             cp -a /src /work && chown -R builder /work &&
+             mkdir -p /tmp/out && chown builder /tmp/out &&
+             su builder -c "OUT=/tmp/out sh /work/packaging/build-arch.sh" &&
+             cp /tmp/out/* /out/ && chown --reference=/out /out/*'
         exit $?
     fi
     echo "build-arch.sh: install makepkg (pacman) or docker" >&2
