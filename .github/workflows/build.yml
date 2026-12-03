@@ -123,7 +123,7 @@ jobs:
         run: |
           cp skills/sydb/SKILL.md dist/
           cd dist
-          sha256sum *.sisx *.exe *.deb *.rpm *.pkg.tar.* SKILL.md > SHA256SUMS
+          sha256sum ./*.sisx ./*.exe ./*.deb ./*.rpm ./*.pkg.tar.* SKILL.md > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create or update GitHub release
@@ -145,11 +145,5 @@ jobs:
             gh release create "$TAG" dist/* \
               --repo "$GITHUB_REPOSITORY" \
               --title "sydb $VERSION" \
-              --notes "adb for Symbian phones, built by GitHub Actions.
-
-Phone (SISX): signed with a development certificate; install on a jailbroken E51 with the installserver/Open4All patches. It installs the server, a TCP configuration and a startup-list record. The token is C:\\data\\sydbd.token after the first boot.
-
-Host CLI (Python 3): install the .deb with apt, the .rpm with dnf, or the .pkg.tar.zst with pacman. Run \`sydb --help\` and \`sydb skill\`.
-
-Verify downloads with SHA256SUMS."
+              --notes-file .github/release-notes.md
           fi
