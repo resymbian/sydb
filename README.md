@@ -64,7 +64,7 @@ sudo apt install ./sydb_0.1.0_all.deb
 **Fedora / RHEL / openSUSE (RPM)**
 
 ```sh
-sudo dnf install ./sydb-0.1.0-1.fc45.noarch.rpm
+sudo dnf install ./sydb-0.1.0-1.noarch.rpm
 ```
 
 **Arch Linux / Manjaro**
