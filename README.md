@@ -114,22 +114,30 @@ install -Dm644 "$(sydb skill path)" ~/.agents/skills/sydb/SKILL.md
 Every release includes the same file as `SKILL.md`, and the source lives at
 [`skills/sydb/SKILL.md`](skills/sydb/SKILL.md).
 
-## Build the packages
+## Build and release
+
+Every release is built by GitHub Actions (`.github/workflows/build.yml`), never from a developer
+machine:
+
+* `sisx`: builds the S60 SDK image (`packaging/docker/Dockerfile`), compiles `sydbd.exe` with the
+  image's GCCE toolchain, compiles the autostart resource, signs the SISX and asserts its UID and
+  signature.
+* `host`: builds the `.deb` on Ubuntu, the `.rpm` in a Fedora container and the Arch package in an
+  Arch container (`packaging/build-all.sh`).
+* `release`: downloads both artifacts, adds `SKILL.md` and `SHA256SUMS`, and creates or updates the
+  `v<version>` release. A tag pushed by hand must match `VERSION` and the version line in
+  `server/sydbd.pkg`.
+
+The same steps run locally when the tools are available:
 
 ```sh
-# host CLI: .deb, .rpm and the Arch package
-sh packaging/build-all.sh
-
-# phone SISX (needs the S60 3rd FP1 SDK and makesis/signsis/rcomp)
-S60SDK=/path/to/S60_3rd_FP1/Epoc32 \
-GCC14=/opt/symbianelf/bin/arm-none-symbianelf \
-ELF2E32=/opt/elf2e32/bin/elf2e32_next \
-server/build.sh
-server/package.sh
+sh packaging/build-all.sh    # deb + rpm + Arch package
+server/build.sh              # needs S60SDK/GCC14/ELF2E32
+server/package.sh            # needs makesis/signsis/rcomp and a preprocessor
 ```
 
-`packaging/build-rpm.sh` uses a local `rpmbuild` when available and otherwise a throw-away Fedora
-container. `server/package.sh` signs with a fresh development certificate unless
+`packaging/build-rpm.sh` and `packaging/build-arch.sh` fall back to a throw-away container when the
+native tool is missing. `server/package.sh` signs with a fresh development certificate unless
 `server/dev.key`/`server/dev.cer` exist.
 
 ## Authentication

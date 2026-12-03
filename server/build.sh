@@ -21,14 +21,20 @@ OPT=(-O2)
 sed 's#"\.\.\\symcpp\.h"#<symcpp.h>#' "$SDK/include/gcce/gcce.h" > "$OBJ/gcce_fixed.h"
 CXXFLAGS=(
   -c -march=armv5t -marm -mthumb-interwork -mfloat-abi=soft "${OPT[@]}" -std=gnu++98
-  -nostdinc -fno-exceptions -fno-rtti -fno-threadsafe-statics -fshort-wchar
-  -fno-strict-aliasing -fno-builtin -Wno-attributes -Wno-narrowing -Wno-return-local-addr
+  -nostdinc -fno-exceptions -fno-rtti -fshort-wchar
+  -fno-strict-aliasing -fno-builtin
   -D__SYMBIAN32__ -D__EPOC32__ -D__MARM__ -D__MARM_ARMV5__ -D__EABI__ -D__GCCE__
   -D__EXE__ -D_UNICODE -D__SUPPORT_CPP_EXCEPTIONS__ -DNDEBUG -D_UREL
   -D__PRODUCT_INCLUDE__="\"$SDK/include/variant/symbian_os_v9.2.hrh\""
   -include "$OBJ/gcce_fixed.h"
   -I"$SDK/include" -I"$SDK/include/variant" -I"$SDK/include/gcce"
 )
+# The S60 GCCE 3.4.3 lacks a few warning/codegen switches that GCC 14 accepts.
+for opt in -fno-threadsafe-statics -Wno-attributes -Wno-narrowing -Wno-return-local-addr; do
+  if echo 'int sydb_probe;' | "$GCC-g++" "$opt" -x c++ -c -o /dev/null - >/dev/null 2>&1; then
+    CXXFLAGS+=("$opt")
+  fi
+done
 LIBGCC="$("$GCC-g++" -march=armv5t -mfloat-abi=soft -print-libgcc-file-name)"
 "$GCC-as" -march=armv5t -mfloat-abi=soft -o "$OBJ/startup.o" "$HERE/startup.s"
 # elf2e32 finds each import as <name>{000a0000}.dso in one directory; add the SDK libraries and

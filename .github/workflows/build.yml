@@ -1,0 +1,155 @@
+name: build
+
+# Every artifact is built here: the SISX in the pinned S60 SDK image and the
+# deb/rpm/Arch packages in the matching distributions. On main the release tag
+# is v<version from VERSION>; a v* tag pushed by hand must agree with it.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# main and its version tag build the same tree; keep one run and let the
+# newest one win instead of downloading the 3.7 GB SDK twice.
+concurrency:
+  group: sydb-build
+  cancel-in-progress: true
+
+jobs:
+  sisx:
+    name: Build and sign SISX
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read and validate the version
+        id: version
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          pkg_version="$(sed -n 's/^#{"sydb"},(0xE0001DC0),\([0-9]*\),\([0-9]*\),\([0-9]*\)$/\1.\2.\3/p' server/sydbd.pkg)"
+          if [ -z "$version" ] || [ "$version" != "$pkg_version" ]; then
+            echo "VERSION $version does not match sydbd.pkg $pkg_version" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sydb $version"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build the S60 toolchain image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          load: true
+          tags: sydb-sdk:latest
+          # The SDK is a 3.7 GB download from the Internet Archive; rebuilding
+          # it on every push would take longer than the compile it supports.
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Compile, package and sign
+        run: |
+          mkdir -p out
+          chmod 777 out
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/out:/out" \
+            sydb-sdk:latest
+          ls -l out
+
+      - name: Upload the phone package
+        uses: actions/upload-artifact@v4
+        with:
+          name: sydb-sisx
+          path: out/*
+          if-no-files-found: error
+
+  host:
+    name: Build Linux packages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build deb, rpm and Arch packages
+        run: sh packaging/build-all.sh
+
+      - name: Upload the host packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: sydb-host
+          path: |
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.*
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: github.event_name != 'pull_request'
+    needs: [sisx, host]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download the SISX
+        uses: actions/download-artifact@v4
+        with:
+          name: sydb-sisx
+          path: dist
+
+      - name: Download the host packages
+        uses: actions/download-artifact@v4
+        with:
+          name: sydb-host
+          path: dist
+
+      - name: Add the skill and checksums
+        run: |
+          cp skills/sydb/SKILL.md dist/
+          cd dist
+          sha256sum *.sisx *.exe *.deb *.rpm *.pkg.tar.* SKILL.md > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.sisx.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="v$VERSION"
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Updating existing release $TAG"
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            echo "Creating release $TAG"
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "sydb $VERSION" \
+              --notes "adb for Symbian phones, built by GitHub Actions.
+
+Phone (SISX): signed with a development certificate; install on a jailbroken E51 with the installserver/Open4All patches. It installs the server, a TCP configuration and a startup-list record. The token is C:\\data\\sydbd.token after the first boot.
+
+Host CLI (Python 3): install the .deb with apt, the .rpm with dnf, or the .pkg.tar.zst with pacman. Run \`sydb --help\` and \`sydb skill\`.
+
+Verify downloads with SHA256SUMS."
+          fi

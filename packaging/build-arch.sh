@@ -4,6 +4,24 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+# Arch is not the host everywhere (CI runs Ubuntu), so fall back to a
+# throw-away Arch container and run this same script as a normal user.
+if ! command -v makepkg >/dev/null 2>&1; then
+    if command -v docker >/dev/null 2>&1; then
+        OUT=${OUT:-$ROOT/dist}
+        mkdir -p "$OUT"
+        docker run --rm -v "$ROOT:/src:ro,z" -v "$OUT:/out:z" archlinux:latest sh -c \
+            'pacman -Sy --noconfirm --needed base-devel python >/dev/null &&
+             useradd -m builder &&
+             cp -a /src /work && chown -R builder /work /out &&
+             su builder -c "OUT=/out sh /work/packaging/build-arch.sh"'
+        exit $?
+    fi
+    echo "build-arch.sh: install makepkg (pacman) or docker" >&2
+    exit 1
+fi
+
 VERSION=$(tr -d '[:space:]' < "$ROOT/VERSION")
 OUT=${OUT:-$ROOT/dist}
 WORK=$(mktemp -d)
