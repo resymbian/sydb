@@ -54,7 +54,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.2";
+static const char KVersion[] = "0.2.3";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -1424,19 +1424,22 @@ static void ShowPairingInfo(RFs& aFs, TInt aPort, const TDesC8& aToken)
 	RConnection conn;
 	TInetAddr bestAddr;
 	TBool foundIp = EFalse;
+	TInt startErr = KErrGeneral;
 	if (ss.Connect() == KErrNone)
 		{
 		if (conn.Open(ss) == KErrNone)
 			{
-			conn.Start();
+			startErr = conn.Start();
 			RSocket sock;
-			if (sock.Open(ss, KAfInet, KSockDatagram, KProtocolInetUdp, conn) == KErrNone)
+			if (sock.Open(ss, KAfInet, KSockStream, KProtocolInetTcp) == KErrNone)
 				{
 				sock.SetOpt(KSoInetEnumInterfaces, KSolInetIfCtrl, 1);
 				TPckgBuf<TSoInetInterfaceInfo> info;
 				while (sock.GetOpt(KSoInetNextInterface, KSolInetIfCtrl, info) == KErrNone)
 					{
-					TInetAddr& addr = info().iAddress;
+					TInetAddr addr = info().iAddress;
+					if (addr.IsV4Mapped())
+						addr.ConvertToV4();
 					if (addr.Family() == KAfInet && !addr.IsLoopback() && addr.Address() != 0)
 						{
 						bestAddr = addr;
@@ -1446,17 +1449,14 @@ static void ShowPairingInfo(RFs& aFs, TInt aPort, const TDesC8& aToken)
 					}
 				sock.Close();
 				}
-			// Keep connection open while showing info; daemon listens on KInetAddrAny.
-			conn.Close();
 			}
-		ss.Close();
 		}
 
 	TBuf<32> ipStr;
 	if (foundIp)
 		bestAddr.Output(ipStr);
 	else
-		ipStr.Copy(_L("No Wi-Fi IP"));
+		ipStr.Format(_L("No IP (conn=%d)"), startErr);
 
 	TBuf<32> codeStr;
 	TInt copyLen = aToken.Length() > 24 ? 24 : aToken.Length();
@@ -1471,6 +1471,8 @@ static void ShowPairingInfo(RFs& aFs, TInt aPort, const TDesC8& aToken)
 			CAknQueryDialog::ENoTone, ETrue);
 	User::WaitForRequest(st);
 	delete q;
+	conn.Close();
+	ss.Close();
 	}
 
 TInt CServer::Run()
