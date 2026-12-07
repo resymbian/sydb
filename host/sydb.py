@@ -37,7 +37,7 @@ import sys
 import time
 import zlib
 
-__version__ = "0.2.6"
+__version__ = "0.2.7"
 
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")
@@ -156,7 +156,7 @@ class Link:
                 ch = int(parts[6])
             elif len(parts) == 6:
                 mac = rest
-                ch = 12
+                ch = 22
             else:
                 raise SystemExit("sydb: bt transport must be bt:AA:BB:CC:DD:EE:FF[:CH]")
             self.sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)

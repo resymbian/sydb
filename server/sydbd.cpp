@@ -55,7 +55,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.6";
+static const char KVersion[] = "0.2.7";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -627,7 +627,7 @@ class CBtLink : public MLink
 	{
 public:
 	CBtLink() : iSockServOpen(EFalse), iListenOpen(EFalse), iConnOpen(EFalse) {}
-	TInt Open(TInt aChannel);
+	TInt Open(TInt& aChannel);
 	TInt Accept(RFs& aFs);
 	void PeerName(TDes& aOut);
 	void DropClient();
@@ -641,7 +641,7 @@ private:
 	TBool iSockServOpen, iListenOpen, iConnOpen;
 	};
 
-TInt CBtLink::Open(TInt aChannel)
+TInt CBtLink::Open(TInt& aChannel)
 	{
 	TInt r = iSockServ.Connect();
 	if (r != KErrNone)
@@ -651,14 +651,30 @@ TInt CBtLink::Open(TInt aChannel)
 	if (r != KErrNone)
 		return r;
 	iListenOpen = ETrue;
-	TBTSockAddr addr;
-	addr.SetPort(aChannel);
+
 	TBTServiceSecurity sec;
 	sec.SetAuthentication(EFalse);
 	sec.SetEncryption(EFalse);
 	sec.SetAuthorisation(EFalse);
-	addr.SetSecurity(sec);
-	r = iListen.Bind(addr);
+
+	// Try preferred channel first, then scan 20..30 and 13..19 if KErrInUse (-14).
+	TInt candidates[] = { aChannel, 22, 23, 24, 25, 26, 27, 28, 29, 30, 20, 21, 15, 16, 17, 18, 19 };
+	TInt numCand = sizeof(candidates) / sizeof(candidates[0]);
+	r = KErrInUse;
+	for (TInt i = 0; i < numCand; i++)
+		{
+		TBTSockAddr addr;
+		addr.SetPort(candidates[i]);
+		addr.SetSecurity(sec);
+		r = iListen.Bind(addr);
+		if (r == KErrNone)
+			{
+			aChannel = candidates[i];
+			break;
+			}
+		if (r != KErrInUse)
+			return r;
+		}
 	if (r != KErrNone)
 		return r;
 	r = iListen.Listen(1);
@@ -1259,7 +1275,7 @@ void CWriter::End()
 class CServer
 	{
 public:
-	CServer() : iLinkKind(0), iPort(5555), iBtChannel(12), iUnit(1), iSelfTest(0), iAuthed(EFalse), iAuthFails(0) {}
+	CServer() : iLinkKind(0), iPort(5555), iBtChannel(22), iUnit(1), iSelfTest(0), iAuthed(EFalse), iAuthFails(0) {}
 	TInt Run();
 private:
 	TInt LoadConfig();
