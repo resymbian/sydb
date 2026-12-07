@@ -24,6 +24,7 @@
 #include <es_sock.h>
 #include <in_sock.h>
 #include <in_iface.h>
+#include <bt_sock.h>
 // Avkon's global confirmation query, declared directly instead of including
 // <aknglobalconfirmationquery.h>: that header pulls in the whole query-dialog
 // implementation, which needs C++ exceptions that the GCCE 3.4.3 runtime here
@@ -54,7 +55,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.5";
+static const char KVersion[] = "0.2.6";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -622,6 +623,138 @@ void CTcpLink::Close()
 	if (iSockServOpen) { iSockServ.Close(); iSockServOpen = EFalse; }
 	}
 
+class CBtLink : public MLink
+	{
+public:
+	CBtLink() : iSockServOpen(EFalse), iListenOpen(EFalse), iConnOpen(EFalse) {}
+	TInt Open(TInt aChannel);
+	TInt Accept(RFs& aFs);
+	void PeerName(TDes& aOut);
+	void DropClient();
+	TInt Read(TUint8* aBuf, TInt aMax);
+	TInt Write(const TDesC8& aData);
+	void Close();
+private:
+	RSocketServ iSockServ;
+	RSocket iListen;
+	RSocket iConn;
+	TBool iSockServOpen, iListenOpen, iConnOpen;
+	};
+
+TInt CBtLink::Open(TInt aChannel)
+	{
+	TInt r = iSockServ.Connect();
+	if (r != KErrNone)
+		return r;
+	iSockServOpen = ETrue;
+	r = iListen.Open(iSockServ, KBTAddrFamily, KSockStream, KRFCOMM);
+	if (r != KErrNone)
+		return r;
+	iListenOpen = ETrue;
+	TBTSockAddr addr;
+	addr.SetPort(aChannel);
+	TBTServiceSecurity sec;
+	sec.SetAuthentication(EFalse);
+	sec.SetEncryption(EFalse);
+	sec.SetAuthorisation(EFalse);
+	addr.SetSecurity(sec);
+	r = iListen.Bind(addr);
+	if (r != KErrNone)
+		return r;
+	r = iListen.Listen(1);
+	if (r != KErrNone)
+		return r;
+	P("listening on bt rfcomm ch %d", aChannel);
+	return KErrNone;
+	}
+
+TInt CBtLink::Accept(RFs& aFs)
+	{
+	DropClient();
+	TInt r = iConn.Open(iSockServ);
+	if (r != KErrNone)
+		return r;
+	RTimer tm;
+	TBool hasTimer = (tm.CreateLocal() == KErrNone);
+	for (;;)
+		{
+		TRequestStatus st, tst;
+		iListen.Accept(iConn, st);
+		if (hasTimer)
+			{
+			tm.After(tst, 2000000);
+			User::WaitForRequest(st, tst);
+			if (st == KRequestPending)
+				{
+				iListen.CancelAccept();
+				User::WaitForRequest(st);
+				TEntry e;
+				if (aFs.Entry(_L("C:\\data\\sydbd.stop"), e) == KErrNone)
+					{
+					tm.Close();
+					iConn.Close();
+					return KErrCancel;
+					}
+				continue;
+				}
+			tm.Cancel();
+			User::WaitForRequest(tst);
+			}
+		else
+			{
+			User::WaitForRequest(st);
+			}
+		if (st.Int() != KErrNone)
+			{
+			if (hasTimer) tm.Close();
+			iConn.Close();
+			return st.Int();
+			}
+		if (hasTimer) tm.Close();
+		iConnOpen = ETrue;
+		return KErrNone;
+		}
+	}
+
+void CBtLink::PeerName(TDes& aOut)
+	{
+	TBTSockAddr peer;
+	iConn.RemoteName(peer);
+	peer.BTAddr().GetReadable(aOut);
+	}
+
+void CBtLink::DropClient()
+	{
+	if (iConnOpen) { iConn.Close(); iConnOpen = EFalse; }
+	}
+
+TInt CBtLink::Read(TUint8* aBuf, TInt aMax)
+	{
+	if (!iConnOpen) return KErrDisconnected;
+	TPtr8 p(aBuf, 0, aMax);
+	TSockXfrLength len;
+	TRequestStatus st;
+	iConn.RecvOneOrMore(p, 0, st, len);
+	User::WaitForRequest(st);
+	return st.Int() == KErrNone ? p.Length() : st.Int();
+	}
+
+TInt CBtLink::Write(const TDesC8& aData)
+	{
+	if (!iConnOpen) return KErrDisconnected;
+	TRequestStatus st;
+	iConn.Write(aData, st);
+	User::WaitForRequest(st);
+	return st.Int();
+	}
+
+void CBtLink::Close()
+	{
+	if (iConnOpen) { iConn.Close(); iConnOpen = EFalse; }
+	if (iListenOpen) { iListen.Close(); iListenOpen = EFalse; }
+	if (iSockServOpen) { iSockServ.Close(); iSockServOpen = EFalse; }
+	}
+
 // ------------------------------------------------------------------------------------------------
 // buffered channel: lines for JSON, exact byte counts for payloads
 
@@ -1126,7 +1259,7 @@ void CWriter::End()
 class CServer
 	{
 public:
-	CServer() : iLinkKind(0), iPort(5555), iUnit(1), iSelfTest(0), iAuthed(EFalse), iAuthFails(0) {}
+	CServer() : iLinkKind(0), iPort(5555), iBtChannel(12), iUnit(1), iSelfTest(0), iAuthed(EFalse), iAuthFails(0) {}
 	TInt Run();
 private:
 	TInt LoadConfig();
@@ -1156,8 +1289,9 @@ private:
 
 	RFs iFs;
 	CChannel iChannel;
-	TInt iLinkKind;		// 0 tcp, 1 serial
+	TInt iLinkKind;		// 0 tcp, 1 serial, 2 bt
 	TInt iPort;
+	TInt iBtChannel;
 	TInt iUnit;
 	TInt iSelfTest;		// tcp port for the loopback self test, 0 = off
 	TBuf8<128> iTokenHex;
@@ -1195,9 +1329,15 @@ TInt CServer::LoadConfig()
 		TLex8 lx(val);
 		TInt v = 0;
 		if (key == _L8("transport"))
-			iLinkKind = val.Left(3).CompareF(_L8("ser")) == 0 ? 1 : 0;
+			{
+			if (val.Left(3).CompareF(_L8("ser")) == 0) iLinkKind = 1;
+			else if (val.Left(2).CompareF(_L8("bt")) == 0) iLinkKind = 2;
+			else iLinkKind = 0;
+			}
 		else if (key == _L8("port") && lx.Val(v) == KErrNone)
 			iPort = v;
+		else if (key == _L8("bt_channel") && lx.Val(v) == KErrNone)
+			iBtChannel = v;
 		else if (key == _L8("serial") && lx.Val(v) == KErrNone)
 			iUnit = v;
 		else if (key == _L8("token"))
@@ -1307,7 +1447,7 @@ void CServer::CmdHello(const CRequest& aReq)
 	CWriter w(iChannel);
 	w.Begin(aReq.Id());
 	w.KeyAscii("ver", KVersion);
-	w.KeyAscii("transport", iLinkKind ? "serial" : "tcp");
+	w.KeyAscii("transport", iLinkKind == 1 ? "serial" : (iLinkKind == 2 ? "bt" : "tcp"));
 	w.KeyAscii("auth", "required");
 	TBuf8<40> nz;
 	nz.Copy(iNonceHex);
@@ -1379,6 +1519,16 @@ TInt CServer::ParseArgs(const TDesC& aCmdLine)
 				if (x.Val(v) == KErrNone) iPort = v;
 				}
 			}
+		else if (tok.Left(4) == _L("--bt"))
+			{
+			iLinkKind = 2;
+			if (tok.Length() > 5 && tok[4] == '=')
+				{
+				TLex x(tok.Mid(5));
+				TInt v;
+				if (x.Val(v) == KErrNone) iBtChannel = v;
+				}
+			}
 		else if (tok.Left(8) == _L("--serial"))
 			{
 			iLinkKind = 1;
@@ -1448,6 +1598,21 @@ TInt CServer::OpenTransport()
 		hello.Append(_L8("\",\"transport\":\"serial\",\"auth\":\"required\"}\n"));
 		TInt hw = iChannel.Write(hello);
 		P("hello write -> %d", hw);
+		return KErrNone;
+		}
+	if (iLinkKind == 2)
+		{
+		CBtLink* b = new CBtLink;
+		if (!b)
+			return KErrNoMemory;
+		TInt r = b->Open(iBtChannel);
+		if (r != KErrNone)
+			{
+			P("bt open -> %d", r);
+			delete b;
+			return r;
+			}
+		iChannel.SetLink(b);
 		return KErrNone;
 		}
 	CTcpLink* t = new CTcpLink;
@@ -1539,45 +1704,52 @@ static TBool HasStopFlag(RFs& aFs)
 	return aFs.Entry(_L("C:\\data\\sydbd.stop"), e) == KErrNone;
 	}
 
-static void HandleMenuWhenRunning(RFs& aFs, TInt aPort, const TDesC8& aToken)
+static void HandleMenuWhenRunning(RFs& aFs, TInt aLinkKind, TInt aPort, TInt aBtChannel, const TDesC8& aToken)
 	{
-	TBuf<32> ipStr;
-	TUint32 ip = FindWifiIp(ipStr);
-	if (ip == 0)
-		{
-		// Wi-Fi dropped while idle: bring RConnection back up.
-		RSocketServ ss;
-		RConnection conn;
-		if (ss.Connect() == KErrNone)
-			{
-			if (conn.Open(ss) == KErrNone)
-				{
-				conn.Start();
-				conn.Close();
-				}
-			ss.Close();
-			}
-		FindWifiIp(ipStr);
-		}
-
 	TBuf<32> codeStr;
 	TInt copyLen = aToken.Length() > 24 ? 24 : aToken.Length();
 	for (TInt i = 0; i < copyLen; i++)
 		codeStr.Append((TText)aToken[i]);
 
 	TBuf<192> msg;
-	msg.Format(_L("sydb %S:%d\nCode: %S\nStop sydb?"), &ipStr, aPort, &codeStr);
+	if (aLinkKind == 2)
+		{
+		msg.Format(_L("sydb BT ch %d\nCode: %S\nStop sydb?"), aBtChannel, &codeStr);
+		}
+	else
+		{
+		TBuf<32> ipStr;
+		TUint32 ip = FindWifiIp(ipStr);
+		if (ip == 0)
+			{
+			RSocketServ ss;
+			RConnection conn;
+			if (ss.Connect() == KErrNone)
+				{
+				if (conn.Open(ss) == KErrNone)
+					{
+					conn.Start();
+					conn.Close();
+					}
+				ss.Close();
+				}
+			FindWifiIp(ipStr);
+			}
+		msg.Format(_L("sydb %S:%d\nCode: %S\nStop sydb?"), &ipStr, aPort, &codeStr);
+		}
 	if (ShowQuery(msg))
 		{
 		RFile f;
 		if (f.Replace(aFs, _L("C:\\data\\sydbd.stop"), EFileWrite | EFileShareAny) == KErrNone)
 			f.Close();
-		// Wake up the daemon's blocking Accept() via loopback.
-		CTcpLink* wake = new CTcpLink;
-		if (wake)
+		if (aLinkKind == 0)
 			{
-			wake->Connect(KInetAddrLoop, aPort);
-			delete wake;
+			CTcpLink* wake = new CTcpLink;
+			if (wake)
+				{
+				wake->Connect(KInetAddrLoop, aPort);
+				delete wake;
+				}
 			}
 		}
 	}
@@ -1610,17 +1782,19 @@ TInt CServer::Run()
 	if (lock.OpenGlobal(_L("sydbd_lock")) == KErrNone)
 		{
 		lock.Close();
-		HandleMenuWhenRunning(iFs, iPort, iTokenHex);
+		HandleMenuWhenRunning(iFs, iLinkKind, iPort, iBtChannel, iTokenHex);
 		iFs.Close();
 		return KErrNone;
 		}
 	lock.CreateGlobal(_L("sydbd_lock"));
-	P("sydbd %s: transport %s", KVersion, iLinkKind ? "serial" : "tcp");
+	P("sydbd %s: transport %s", KVersion, iLinkKind == 1 ? "serial" : (iLinkKind == 2 ? "bt" : "tcp"));
 	r = OpenTransport();
 	if (r != KErrNone)
 		{
 		P("no transport: %d", r);
-		ShowQuery(_L("sydb: cannot open Wi-Fi/TCP"));
+		TBuf<96> err;
+		err.Format(_L("sydb open failed (%d)"), r);
+		ShowQuery(err);
 		lock.Close();
 		iFs.Close();
 		return r;
@@ -1629,6 +1803,16 @@ TInt CServer::Run()
 		{
 		TInt probe = ((CTcpLink*)iChannel.Link())->ProbeSelf(iPort);
 		ShowPairingInfo(iPort, iTokenHex, probe);
+		}
+	else if (iLinkKind == 2)
+		{
+		TBuf<32> codeStr;
+		TInt copyLen = iTokenHex.Length() > 24 ? 24 : iTokenHex.Length();
+		for (TInt i = 0; i < copyLen; i++)
+			codeStr.Append((TText)iTokenHex[i]);
+		TBuf<160> msg;
+		msg.Format(_L("sydb BT ch %d\nCode: %S\nReady!"), iBtChannel, &codeStr);
+		ShowQuery(msg);
 		}
 	Serve();
 	iChannel.SetLink(0);
@@ -1754,6 +1938,41 @@ void CServer::Serve()
 		{
 		ServeLines();
 		return;
+		}
+	if (iLinkKind == 2)
+		{
+		CBtLink* b = (CBtLink*)iChannel.Link();
+		for (;;)
+			{
+			TInt r = b->Accept(iFs);
+			if (HasStopFlag(iFs))
+				{
+				iFs.Delete(_L("C:\\data\\sydbd.stop"));
+				b->DropClient();
+				ShowQuery(_L("sydb stopped"));
+				return;
+				}
+			if (r != KErrNone)
+				{
+				P("bt accept -> %d", r);
+				User::After(1000000);
+				continue;
+				}
+			iChannel.Reset();
+			ResetSession();
+			TBuf<64> peerText;
+			b->PeerName(peerText);
+			if (peerText.Length() == 0)
+				peerText = _L("Bluetooth client");
+			if (!ConfirmConnection(peerText))
+				{
+				b->DropClient();
+				P("bt client denied");
+				continue;
+				}
+			ServeLines();
+			P("bt client gone");
+			}
 		}
 	CTcpLink* t = (CTcpLink*)iChannel.Link();
 	for (;;)
@@ -1908,7 +2127,7 @@ void CServer::CmdInfo(const CRequest& aReq)
 	CWriter w(iChannel);
 	w.Begin(aReq.Id());
 	w.KeyAscii("ver", KVersion);
-	w.KeyAscii("transport", iLinkKind ? "serial" : "tcp");
+	w.KeyAscii("transport", iLinkKind == 1 ? "serial" : (iLinkKind == 2 ? "bt" : "tcp"));
 	w.KeyUint("uptime_ms", (TUint)User::TickCount());
 	TInt v = 0;
 	if (HAL::Get(HALData::EManufacturer, v) == KErrNone)

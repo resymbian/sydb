@@ -37,7 +37,7 @@ import sys
 import time
 import zlib
 
-__version__ = "0.2.5"
+__version__ = "0.2.6"
 
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")
@@ -149,6 +149,19 @@ class Link:
             if not os.path.exists(rest):
                 raise SystemExit("sydb: no such pty: %s" % rest)
             self.fd = os.open(rest, os.O_RDWR | os.O_NOCTTY)
+        elif kind == "bt":
+            parts = rest.split(":")
+            if len(parts) == 7:
+                mac = ":".join(parts[:6])
+                ch = int(parts[6])
+            elif len(parts) == 6:
+                mac = rest
+                ch = 12
+            else:
+                raise SystemExit("sydb: bt transport must be bt:AA:BB:CC:DD:EE:FF[:CH]")
+            self.sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            self.sock.settimeout(timeout)
+            self.sock.connect((mac, ch))
         else:
             raise SystemExit("sydb: unknown transport %r" % kind)
         self.next_id = 1
