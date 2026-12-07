@@ -41,6 +41,10 @@ cpp -P -I"$EPOCROOT/epoc32/include" "$HERE/sydbd_startup.rss" > "$WORK/sydbd_sta
 rcomp -u -i"$WORK/sydbd_startup.i" -o"$WORK/sydbd_startup.rsc" < "$WORK/sydbd_startup.i"
 [ -s "$WORK/sydbd_startup.rsc" ]
 
+cpp -P -I"$EPOCROOT/epoc32/include" "$HERE/sydbd_reg.rss" > "$WORK/sydbd_reg.i"
+rcomp -u -i"$WORK/sydbd_reg.i" -o"$WORK/sydbd_reg.rsc" < "$WORK/sydbd_reg.i"
+[ -s "$WORK/sydbd_reg.rsc" ]
+
 cd "$WORK"
 makesis sydbd.pkg sydb_unsigned.sis
 

@@ -23,6 +23,7 @@
 #include <random.h>
 #include <es_sock.h>
 #include <in_sock.h>
+#include <in_iface.h>
 // Avkon's global confirmation query, declared directly instead of including
 // <aknglobalconfirmationquery.h>: that header pulls in the whole query-dialog
 // implementation, which needs C++ exceptions that the GCCE 3.4.3 runtime here
@@ -53,7 +54,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.1";
+static const char KVersion[] = "0.2.2";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -1180,13 +1181,22 @@ TInt CServer::EnsureToken()
 	TInt r = HexToBin(iTokenHex, iToken);
 	if (r == KErrNone && iToken.Length() >= 16)
 		{
-		P("token: using configured value");
+		P("token: using configured hex value");
 		return KErrNone;
 		}
-	// First boot: generate one and leave it where a file manager can show it.
-	iToken.SetLength(16);
-	RandomBytes(iToken);
-	BinToHex(iToken, iTokenHex);
+	if (iTokenHex.Length() >= 6)
+		{
+		iToken.Copy(iTokenHex);
+		P("token: using configured short code");
+		return KErrNone;
+		}
+	// First boot: generate an easy-to-type 6-digit pairing PIN in C:\data\sydbd.token.
+	TBuf8<6> raw;
+	RandomBytes(raw);
+	iTokenHex.Zero();
+	for (TInt i = 0; i < 6; i++)
+		iTokenHex.Append((TUint8)('0' + (raw[i] % 10)));
+	iToken.Copy(iTokenHex);
 	RFile f;
 	r = f.Replace(iFs, _L("C:\\data\\sydbd.token"), EFileWrite | EFileShareAny);
 	if (r == KErrNone)
@@ -1407,6 +1417,62 @@ TInt CServer::OpenTransport()
 	return KErrNone;
 	}
 
+static void ShowPairingInfo(RFs& aFs, TInt aPort, const TDesC8& aToken)
+	{
+	// Start WLAN/IAP connection so the phone brings up Wi-Fi and gets an IP.
+	RSocketServ ss;
+	RConnection conn;
+	TInetAddr bestAddr;
+	TBool foundIp = EFalse;
+	if (ss.Connect() == KErrNone)
+		{
+		if (conn.Open(ss) == KErrNone)
+			{
+			conn.Start();
+			RSocket sock;
+			if (sock.Open(ss, KAfInet, KSockDatagram, KProtocolInetUdp, conn) == KErrNone)
+				{
+				sock.SetOpt(KSoInetEnumInterfaces, KSolInetIfCtrl, 1);
+				TPckgBuf<TSoInetInterfaceInfo> info;
+				while (sock.GetOpt(KSoInetNextInterface, KSolInetIfCtrl, info) == KErrNone)
+					{
+					TInetAddr& addr = info().iAddress;
+					if (addr.Family() == KAfInet && !addr.IsLoopback() && addr.Address() != 0)
+						{
+						bestAddr = addr;
+						foundIp = ETrue;
+						break;
+						}
+					}
+				sock.Close();
+				}
+			// Keep connection open while showing info; daemon listens on KInetAddrAny.
+			conn.Close();
+			}
+		ss.Close();
+		}
+
+	TBuf<32> ipStr;
+	if (foundIp)
+		bestAddr.Output(ipStr);
+	else
+		ipStr.Copy(_L("No Wi-Fi IP"));
+
+	TBuf<32> codeStr;
+	TInt copyLen = aToken.Length() > 24 ? 24 : aToken.Length();
+	for (TInt i = 0; i < copyLen; i++)
+		codeStr.Append((TText)aToken[i]);
+
+	TBuf<160> msg;
+	msg.Format(_L("sydb %S:%d\nCode: %S"), &ipStr, aPort, &codeStr);
+	CAknGlobalConfirmationQuery* q = CAknGlobalConfirmationQuery::NewL();
+	TRequestStatus st;
+	q->ShowConfirmationQueryL(st, msg, KSoftkeysYesNo, 0, KNullDesC, 0, -1,
+			CAknQueryDialog::ENoTone, ETrue);
+	User::WaitForRequest(st);
+	delete q;
+	}
+
 TInt CServer::Run()
 	{
 	TInt r = iFs.Connect();
@@ -1431,6 +1497,17 @@ TInt CServer::Run()
 		iFs.Close();
 		return r;
 		}
+	// If sydbd is already running in background, the user launched it from the
+	// App Menu: bring up Wi-Fi and display IP + pairing code, then exit.
+	RMutex lock;
+	if (lock.OpenGlobal(_L("sydbd_lock")) == KErrNone)
+		{
+		lock.Close();
+		ShowPairingInfo(iFs, iPort, iTokenHex);
+		iFs.Close();
+		return KErrNone;
+		}
+	lock.CreateGlobal(_L("sydbd_lock"));
 	P("sydbd %s: transport %s", KVersion, iLinkKind ? "serial" : "tcp");
 	r = OpenTransport();
 	if (r != KErrNone)

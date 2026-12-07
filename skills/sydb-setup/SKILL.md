@@ -25,13 +25,15 @@ If not installed, help the user install the latest release package for their dis
 2. Open the `.sisx` from the phone's **File Manager** and install it to Phone Memory (`C:`).
 3. **Reboot the phone** so the S60 startup-list (`C:\private\101f875a\import\E0001DC0.rsc`) launches `sydbd.exe` automatically.
 
-## 4. Retrieve the per-phone token
-On first boot, `sydbd.exe` generates a 64-character hex token in `C:\data\sydbd.token`.
-1. Ask the user to open `C:\data\sydbd.token` on the phone (e.g. X-plore / Y-Browser) and paste or read the 64 hex characters.
-2. Save it on the host with restricted permissions:
+## 4. Connect Wi-Fi and get the pairing code + IP
+1. After rebooting, open **`sydbd`** from the phone's **Applications menu** (`Aplicaciones`).
+2. It will prompt you to select your **Wi-Fi access point**, connect, and display a popup on screen with:
+   - Your phone's **Wi-Fi IP and port** (e.g. `192.168.1.42:5555`)
+   - Your **6-digit pairing code** (also saved in `C:\data\sydbd.token`)
+3. Save the 6-digit code on the host:
 ```sh
 mkdir -p ~/.config/sydb
-printf '%s\n' '<64-HEX-CHARS>' > ~/.config/sydb/token
+printf '%s\n' '<6-DIGIT-CODE>' > ~/.config/sydb/token
 chmod 600 ~/.config/sydb/token
 ```
 

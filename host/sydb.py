@@ -37,7 +37,7 @@ import sys
 import time
 import zlib
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")
@@ -196,9 +196,12 @@ class Link:
         nonce_hex = hello.get("nonce")
         if not hello.get("ok") or not nonce_hex:
             raise SystemExit("sydb: phone did not offer authentication")
-        try:
-            key = bytes.fromhex(token)
-        except ValueError:
+        if len(token) >= 32:
+            try:
+                key = bytes.fromhex(token)
+            except ValueError:
+                key = token.encode()
+        else:
             key = token.encode()
         proof = hmac.new(key, bytes.fromhex(nonce_hex), hashlib.sha256).hexdigest()
         rep = self.request("auth", proof=proof)
