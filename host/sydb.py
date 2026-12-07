@@ -37,7 +37,7 @@ import sys
 import time
 import zlib
 
-__version__ = "0.2.7"
+__version__ = "0.2.8"
 
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")

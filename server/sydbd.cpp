@@ -55,7 +55,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.7";
+static const char KVersion[] = "0.2.8";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -684,52 +684,22 @@ TInt CBtLink::Open(TInt& aChannel)
 	return KErrNone;
 	}
 
-TInt CBtLink::Accept(RFs& aFs)
+TInt CBtLink::Accept(RFs& /*aFs*/)
 	{
 	DropClient();
 	TInt r = iConn.Open(iSockServ);
 	if (r != KErrNone)
 		return r;
-	RTimer tm;
-	TBool hasTimer = (tm.CreateLocal() == KErrNone);
-	for (;;)
+	TRequestStatus st;
+	iListen.Accept(iConn, st);
+	User::WaitForRequest(st);
+	if (st.Int() != KErrNone)
 		{
-		TRequestStatus st, tst;
-		iListen.Accept(iConn, st);
-		if (hasTimer)
-			{
-			tm.After(tst, 2000000);
-			User::WaitForRequest(st, tst);
-			if (st == KRequestPending)
-				{
-				iListen.CancelAccept();
-				User::WaitForRequest(st);
-				TEntry e;
-				if (aFs.Entry(_L("C:\\data\\sydbd.stop"), e) == KErrNone)
-					{
-					tm.Close();
-					iConn.Close();
-					return KErrCancel;
-					}
-				continue;
-				}
-			tm.Cancel();
-			User::WaitForRequest(tst);
-			}
-		else
-			{
-			User::WaitForRequest(st);
-			}
-		if (st.Int() != KErrNone)
-			{
-			if (hasTimer) tm.Close();
-			iConn.Close();
-			return st.Int();
-			}
-		if (hasTimer) tm.Close();
-		iConnOpen = ETrue;
-		return KErrNone;
+		iConn.Close();
+		return st.Int();
 		}
+	iConnOpen = ETrue;
+	return KErrNone;
 	}
 
 void CBtLink::PeerName(TDes& aOut)
@@ -1755,18 +1725,22 @@ static void HandleMenuWhenRunning(RFs& aFs, TInt aLinkKind, TInt aPort, TInt aBt
 		}
 	if (ShowQuery(msg))
 		{
-		RFile f;
-		if (f.Replace(aFs, _L("C:\\data\\sydbd.stop"), EFileWrite | EFileShareAny) == KErrNone)
-			f.Close();
-		if (aLinkKind == 0)
+		RProcess me;
+		TProcessId myId = me.Id();
+		TFindProcess find(_L("sydbd*"));
+		TFullName name;
+		while (find.Next(name) == KErrNone)
 			{
-			CTcpLink* wake = new CTcpLink;
-			if (wake)
+			RProcess p;
+			if (p.Open(find) == KErrNone)
 				{
-				wake->Connect(KInetAddrLoop, aPort);
-				delete wake;
+				if (p.Id() != myId)
+					p.Kill(0);
+				p.Close();
 				}
 			}
+		aFs.Delete(_L("C:\\data\\sydbd.stop"));
+		ShowQuery(_L("sydb stopped"));
 		}
 	}
 

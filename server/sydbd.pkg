@@ -1,5 +1,5 @@
 &EN
-#{"sydb"},(0xE0001DC0),0,2,7
+#{"sydb"},(0xE0001DC0),0,2,8
 
 ; S60 3.1 (Nokia E51) and S60 3.2. Without a product ID the installer warns
 ; that the package does not match the phone.
