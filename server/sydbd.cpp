@@ -53,7 +53,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.0";
+static const char KVersion[] = "0.2.1";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -329,6 +329,8 @@ static void JsonEscapeInto(const TDesC& aIn, TDes8& aOut)
 	{
 	for (TInt i = 0; i < aIn.Length(); i++)
 		{
+		if (aOut.Length() + 12 >= aOut.MaxLength())
+			break;
 		TUint c = aIn[i];
 		if (c == '"' || c == '\\')
 			{ aOut.Append('\\'); aOut.Append((TUint8)c); }
@@ -1272,6 +1274,7 @@ void CServer::CmdAuth(const CRequest& aReq)
 	if (r == KErrNone && HexEqualCI(proof, expected))
 		{
 		iAuthed = ETrue;
+		iAuthFails = 0;
 		CWriter w(iChannel);
 		w.Begin(aReq.Id());
 		w.Raw(",\"auth\":\"ok\"");
@@ -1279,6 +1282,11 @@ void CServer::CmdAuth(const CRequest& aReq)
 		return;
 		}
 	iAuthFails++;
+	if (iAuthFails >= 5)
+		{
+		User::After(30000000);
+		iAuthFails = 0;
+		}
 	SendError(aReq, KErrPermissionDenied, "bad token");
 	}
 
@@ -1413,6 +1421,9 @@ TInt CServer::Run()
 		return r;
 		}
 	ResetSession();
+	TBuf<256> cmd;
+	User::CommandLine(cmd);
+	ParseArgs(cmd);
 	if (iSelfTest)
 		{
 		r = SelfTestTcp(iSelfTest);
@@ -1420,9 +1431,6 @@ TInt CServer::Run()
 		iFs.Close();
 		return r;
 		}
-	TBuf<256> cmd;
-	User::CommandLine(cmd);
-	ParseArgs(cmd);
 	P("sydbd %s: transport %s", KVersion, iLinkKind ? "serial" : "tcp");
 	r = OpenTransport();
 	if (r != KErrNone)
@@ -1951,12 +1959,11 @@ void CServer::CmdPush(const CRequest& aReq)
 		SendError(aReq, KErrCorrupt, "crc mismatch");
 		return;
 		}
-	iFs.Delete(path);
-	r = iFs.Rename(tmp, path);
+	r = iFs.Replace(tmp, path);
 	if (r != KErrNone)
 		{
 		iFs.Delete(tmp);
-		SendError(aReq, r, "rename failed");
+		SendError(aReq, r, "replace failed");
 		return;
 		}
 	CWriter w(iChannel);

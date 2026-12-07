@@ -100,6 +100,16 @@ Use `sydb help` for the full English help, or run the checkout directly with
 
 ## AI-agent skill
 
+### Setup with an AI assistant
+
+Copy and paste this prompt to your AI assistant to have it read the setup skill and walk you through installing and configuring `sydb` on your Nokia E51:
+
+```text
+Read https://raw.githubusercontent.com/resymbian/sydb/main/skills/sydb-setup/SKILL.md (or skills/sydb-setup/SKILL.md if you have the repo) and guide me step by step to install, configure, and test sydb on my Nokia S60 3rd phone.
+```
+
+### Usage skill
+
 The CLI ships a skill that tells an agent the transport, token, path, output and safety rules for
 this tool, so it does not have to guess the protocol:
 

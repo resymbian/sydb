@@ -37,7 +37,7 @@ import sys
 import time
 import zlib
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")
@@ -362,6 +362,8 @@ def main(argv):
     try:
         link.authenticate(load_token(a.token, a.token_file))
         if a.json:
+            if a.verb in ("pull", "push", "screenshot"):
+                raise SystemExit("sydb: --json is not supported for binary verb %r" % a.verb)
             rep = link.request(a.verb, **dict(zip(a.args[::2], a.args[1::2]))) if a.args else link.request(a.verb)
             print(json.dumps(rep, indent=2))
         else:
