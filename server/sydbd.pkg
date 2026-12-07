@@ -1,5 +1,5 @@
 &EN
-#{"sydb"},(0xE0001DC0),0,2,3
+#{"sydb"},(0xE0001DC0),0,2,4
 
 ; S60 3.1 (Nokia E51) and S60 3.2. Without a product ID the installer warns
 ; that the package does not match the phone.
@@ -14,5 +14,4 @@
 ; installserver/Open4All patches of a jailbroken E51.
 "sydbd.exe" - "!:\sys\bin\sydbd.exe"
 "sydbd.ini" - "!:\data\sydbd.ini"
-"sydbd_startup.rsc" - "!:\private\101f875a\import\E0001DC0.rsc"
 "sydbd_reg.rsc" - "!:\private\10003a3f\import\apps\sydbd_reg.rsc"

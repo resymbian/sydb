@@ -54,7 +54,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.3";
+static const char KVersion[] = "0.2.4";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -433,7 +433,7 @@ void CSerialLink::Close() { iComm.Close(); }
 class CTcpLink : public MLink
 	{
 public:
-	CTcpLink() : iSockServOpen(EFalse), iListenOpen(EFalse), iConnOpen(EFalse) {}
+	CTcpLink() : iSockServOpen(EFalse), iNetConnOpen(EFalse), iListenOpen(EFalse), iConnOpen(EFalse) {}
 	TInt Open(TInt aPort);
 	TInt Connect(TUint aAddr, TInt aPort);	// client side, for the loopback self test
 	TInt Accept();			// blocks until a client connects
@@ -446,7 +446,8 @@ private:
 	RSocketServ iSockServ;
 	RSocket iListen;
 	RSocket iConn;
-	TBool iSockServOpen, iListenOpen, iConnOpen;
+	TBool iSockServOpen, iNetConnOpen, iListenOpen, iConnOpen;
+	RConnection iNetConn;
 	};
 
 TInt CTcpLink::Open(TInt aPort)
@@ -455,7 +456,14 @@ TInt CTcpLink::Open(TInt aPort)
 	if (r != KErrNone)
 		return r;
 	iSockServOpen = ETrue;
-	r = iListen.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp);
+	if (iNetConn.Open(iSockServ) == KErrNone)
+		{
+		if (iNetConn.Start() == KErrNone)
+			iNetConnOpen = ETrue;
+		}
+	r = iNetConnOpen
+		? iListen.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp, iNetConn)
+		: iListen.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp);
 	if (r != KErrNone)
 		return r;
 	iListenOpen = ETrue;
@@ -572,6 +580,7 @@ void CTcpLink::Close()
 	{
 	if (iConnOpen) { iConn.Close(); iConnOpen = EFalse; }
 	if (iListenOpen) { iListen.Close(); iListenOpen = EFalse; }
+	if (iNetConnOpen) { iNetConn.Close(); iNetConnOpen = EFalse; }
 	if (iSockServOpen) { iSockServ.Close(); iSockServOpen = EFalse; }
 	}
 
@@ -1417,46 +1426,43 @@ TInt CServer::OpenTransport()
 	return KErrNone;
 	}
 
-static void ShowPairingInfo(RFs& aFs, TInt aPort, const TDesC8& aToken)
+static void ShowPairingInfo(TInt aPort, const TDesC8& aToken)
 	{
-	// Start WLAN/IAP connection so the phone brings up Wi-Fi and gets an IP.
 	RSocketServ ss;
-	RConnection conn;
 	TInetAddr bestAddr;
 	TBool foundIp = EFalse;
-	TInt startErr = KErrGeneral;
 	if (ss.Connect() == KErrNone)
 		{
-		if (conn.Open(ss) == KErrNone)
+		RSocket sock;
+		if (sock.Open(ss, KAfInet, KSockStream, KProtocolInetTcp) == KErrNone)
 			{
-			startErr = conn.Start();
-			RSocket sock;
-			if (sock.Open(ss, KAfInet, KSockStream, KProtocolInetTcp) == KErrNone)
+			sock.SetOpt(KSoInetEnumInterfaces, KSolInetIfCtrl, 1);
+			TPckgBuf<TSoInetInterfaceInfo> info;
+			while (sock.GetOpt(KSoInetNextInterface, KSolInetIfCtrl, info) == KErrNone)
 				{
-				sock.SetOpt(KSoInetEnumInterfaces, KSolInetIfCtrl, 1);
-				TPckgBuf<TSoInetInterfaceInfo> info;
-				while (sock.GetOpt(KSoInetNextInterface, KSolInetIfCtrl, info) == KErrNone)
+				TInetAddr addr = info().iAddress;
+				if (addr.IsV4Mapped())
+					addr.ConvertToV4();
+				TUint32 v4 = addr.Address();
+				// Skip loopback (127.x.x.x) and link-local APIPA (169.254.x.x).
+				if (addr.Family() == KAfInet && !addr.IsLoopback() && v4 != 0
+						&& (v4 & 0xFFFF0000) != 0xA9FE0000)
 					{
-					TInetAddr addr = info().iAddress;
-					if (addr.IsV4Mapped())
-						addr.ConvertToV4();
-					if (addr.Family() == KAfInet && !addr.IsLoopback() && addr.Address() != 0)
-						{
-						bestAddr = addr;
-						foundIp = ETrue;
-						break;
-						}
+					bestAddr = addr;
+					foundIp = ETrue;
+					break;
 					}
-				sock.Close();
 				}
+			sock.Close();
 			}
+		ss.Close();
 		}
 
 	TBuf<32> ipStr;
 	if (foundIp)
 		bestAddr.Output(ipStr);
 	else
-		ipStr.Format(_L("No IP (conn=%d)"), startErr);
+		ipStr.Copy(_L("No Wi-Fi IP"));
 
 	TBuf<32> codeStr;
 	TInt copyLen = aToken.Length() > 24 ? 24 : aToken.Length();
@@ -1471,8 +1477,6 @@ static void ShowPairingInfo(RFs& aFs, TInt aPort, const TDesC8& aToken)
 			CAknQueryDialog::ENoTone, ETrue);
 	User::WaitForRequest(st);
 	delete q;
-	conn.Close();
-	ss.Close();
 	}
 
 TInt CServer::Run()
@@ -1499,13 +1503,11 @@ TInt CServer::Run()
 		iFs.Close();
 		return r;
 		}
-	// If sydbd is already running in background, the user launched it from the
-	// App Menu: bring up Wi-Fi and display IP + pairing code, then exit.
 	RMutex lock;
 	if (lock.OpenGlobal(_L("sydbd_lock")) == KErrNone)
 		{
 		lock.Close();
-		ShowPairingInfo(iFs, iPort, iTokenHex);
+		ShowPairingInfo(iPort, iTokenHex);
 		iFs.Close();
 		return KErrNone;
 		}
@@ -1518,6 +1520,8 @@ TInt CServer::Run()
 		iFs.Close();
 		return r;
 		}
+	if (iLinkKind == 0)
+		ShowPairingInfo(iPort, iTokenHex);
 	Serve();
 	iChannel.SetLink(0);
 	iFs.Close();
