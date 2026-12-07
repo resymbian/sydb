@@ -55,7 +55,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.8";
+static const char KVersion[] = "0.2.9";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -1287,6 +1287,7 @@ private:
 	TBool iAuthed;
 	TInt iAuthFails;
 	TBuf<160> iConfirmText;	// kept alive while the global query dialog is open
+	TBuf<64> iAllowedPeer;	// peer approved for the rest of this sydbd session
 	};
 
 TInt CServer::LoadConfig()
@@ -1464,6 +1465,7 @@ void CServer::CmdAuth(const CRequest& aReq)
 		w.End();
 		return;
 		}
+	iAllowedPeer.Zero();
 	iAuthFails++;
 	if (iAuthFails >= 5)
 		{
@@ -1954,11 +1956,15 @@ void CServer::Serve()
 			b->PeerName(peerText);
 			if (peerText.Length() == 0)
 				peerText = _L("Bluetooth client");
-			if (!ConfirmConnection(peerText))
+			if (iAllowedPeer.Length() == 0 || iAllowedPeer != peerText)
 				{
-				b->DropClient();
-				P("bt client denied");
-				continue;
+				if (!ConfirmConnection(peerText))
+					{
+					b->DropClient();
+					P("bt client denied");
+					continue;
+					}
+				iAllowedPeer.Copy(peerText);
 				}
 			ServeLines();
 			P("bt client gone");
@@ -2002,11 +2008,15 @@ void CServer::Serve()
 			}
 		else
 			peerText = _L("an unknown client");
-		if (!ConfirmConnection(peerText))
+		if (iAllowedPeer.Length() == 0 || iAllowedPeer != peerText)
 			{
-			t->DropClient();
-			P("client denied");
-			continue;
+			if (!ConfirmConnection(peerText))
+				{
+				t->DropClient();
+				P("client denied");
+				continue;
+				}
+			iAllowedPeer.Copy(peerText);
 			}
 		ServeLines();
 		P("client gone");
