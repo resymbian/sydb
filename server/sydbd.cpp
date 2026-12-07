@@ -54,7 +54,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.4";
+static const char KVersion[] = "0.2.5";
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -435,6 +435,7 @@ class CTcpLink : public MLink
 public:
 	CTcpLink() : iSockServOpen(EFalse), iNetConnOpen(EFalse), iListenOpen(EFalse), iConnOpen(EFalse) {}
 	TInt Open(TInt aPort);
+	TInt ProbeSelf(TInt aPort);
 	TInt Connect(TUint aAddr, TInt aPort);	// client side, for the loopback self test
 	TInt Accept();			// blocks until a client connects
 	TInt PeerName(TInetAddr& aAddr);
@@ -479,6 +480,43 @@ TInt CTcpLink::Open(TInt aPort)
 		return r;
 	P("listening on tcp port %d", aPort);
 	return KErrNone;
+	}
+
+TInt CTcpLink::ProbeSelf(TInt aPort)
+	{
+	if (!iSockServOpen || !iListenOpen)
+		return KErrNotReady;
+	RSocket srvSide, cliSide;
+	TInt r = srvSide.Open(iSockServ);
+	if (r != KErrNone)
+		return r;
+	r = cliSide.Open(iSockServ, KAfInet, KSockStream, KProtocolInetTcp);
+	if (r != KErrNone)
+		{
+		srvSide.Close();
+		return r;
+		}
+	TRequestStatus acceptSt, connSt;
+	iListen.Accept(srvSide, acceptSt);
+	TInetAddr addr;
+	addr.SetAddress(KInetAddrLoop);
+	addr.SetPort(aPort);
+	cliSide.Connect(addr, connSt);
+	User::WaitForRequest(connSt);
+	if (connSt.Int() == KErrNone)
+		{
+		User::WaitForRequest(acceptSt);
+		r = acceptSt.Int();
+		}
+	else
+		{
+		iListen.CancelAccept();
+		User::WaitForRequest(acceptSt);
+		r = connSt.Int();
+		}
+	cliSide.Close();
+	srvSide.Close();
+	return r;
 	}
 
 TInt CTcpLink::Connect(TUint aAddr, TInt aPort)
@@ -1426,7 +1464,18 @@ TInt CServer::OpenTransport()
 	return KErrNone;
 	}
 
-static void ShowPairingInfo(TInt aPort, const TDesC8& aToken)
+static TBool ShowQuery(const TDesC& aMsg)
+	{
+	CAknGlobalConfirmationQuery* q = CAknGlobalConfirmationQuery::NewL();
+	TRequestStatus st;
+	q->ShowConfirmationQueryL(st, aMsg, KSoftkeysYesNo, 0, KNullDesC, 0, -1,
+			CAknQueryDialog::ENoTone, ETrue);
+	User::WaitForRequest(st);
+	delete q;
+	return st.Int() == KSoftkeyYes;
+	}
+
+static TUint32 FindWifiIp(TDes& aIpStr)
 	{
 	RSocketServ ss;
 	TInetAddr bestAddr;
@@ -1457,26 +1506,80 @@ static void ShowPairingInfo(TInt aPort, const TDesC8& aToken)
 			}
 		ss.Close();
 		}
-
-	TBuf<32> ipStr;
 	if (foundIp)
-		bestAddr.Output(ipStr);
-	else
-		ipStr.Copy(_L("No Wi-Fi IP"));
+		{
+		bestAddr.Output(aIpStr);
+		return bestAddr.Address();
+		}
+	aIpStr.Copy(_L("No Wi-Fi IP"));
+	return 0;
+	}
+
+static void ShowPairingInfo(TInt aPort, const TDesC8& aToken, TInt aProbeErr)
+	{
+	TBuf<32> ipStr;
+	FindWifiIp(ipStr);
 
 	TBuf<32> codeStr;
 	TInt copyLen = aToken.Length() > 24 ? 24 : aToken.Length();
 	for (TInt i = 0; i < copyLen; i++)
 		codeStr.Append((TText)aToken[i]);
 
-	TBuf<160> msg;
-	msg.Format(_L("sydb %S:%d\nCode: %S"), &ipStr, aPort, &codeStr);
-	CAknGlobalConfirmationQuery* q = CAknGlobalConfirmationQuery::NewL();
-	TRequestStatus st;
-	q->ShowConfirmationQueryL(st, msg, KSoftkeysYesNo, 0, KNullDesC, 0, -1,
-			CAknQueryDialog::ENoTone, ETrue);
-	User::WaitForRequest(st);
-	delete q;
+	TBuf<192> msg;
+	if (aProbeErr == KErrNone)
+		msg.Format(_L("sydb %S:%d\nCode: %S\nSelf-test: OK"), &ipStr, aPort, &codeStr);
+	else
+		msg.Format(_L("sydb %S:%d\nCode: %S\nSelf-test: FAIL %d"), &ipStr, aPort, &codeStr, aProbeErr);
+	ShowQuery(msg);
+	}
+
+static TBool HasStopFlag(RFs& aFs)
+	{
+	TEntry e;
+	return aFs.Entry(_L("C:\\data\\sydbd.stop"), e) == KErrNone;
+	}
+
+static void HandleMenuWhenRunning(RFs& aFs, TInt aPort, const TDesC8& aToken)
+	{
+	TBuf<32> ipStr;
+	TUint32 ip = FindWifiIp(ipStr);
+	if (ip == 0)
+		{
+		// Wi-Fi dropped while idle: bring RConnection back up.
+		RSocketServ ss;
+		RConnection conn;
+		if (ss.Connect() == KErrNone)
+			{
+			if (conn.Open(ss) == KErrNone)
+				{
+				conn.Start();
+				conn.Close();
+				}
+			ss.Close();
+			}
+		FindWifiIp(ipStr);
+		}
+
+	TBuf<32> codeStr;
+	TInt copyLen = aToken.Length() > 24 ? 24 : aToken.Length();
+	for (TInt i = 0; i < copyLen; i++)
+		codeStr.Append((TText)aToken[i]);
+
+	TBuf<192> msg;
+	msg.Format(_L("sydb %S:%d\nCode: %S\nStop sydb?"), &ipStr, aPort, &codeStr);
+	if (ShowQuery(msg))
+		{
+		RFile f;
+		if (f.Replace(aFs, _L("C:\\data\\sydbd.stop"), EFileWrite | EFileShareAny) == KErrNone)
+			f.Close();
+		// Wake up the daemon's blocking Accept() via loopback.
+		CTcpLink* wake = new CTcpLink;
+		if (wake)
+			{
+			wake->Connect(KInetAddrLoop, aPort);
+			delete wake;
+			}
+		}
 	}
 
 TInt CServer::Run()
@@ -1507,7 +1610,7 @@ TInt CServer::Run()
 	if (lock.OpenGlobal(_L("sydbd_lock")) == KErrNone)
 		{
 		lock.Close();
-		ShowPairingInfo(iPort, iTokenHex);
+		HandleMenuWhenRunning(iFs, iPort, iTokenHex);
 		iFs.Close();
 		return KErrNone;
 		}
@@ -1517,13 +1620,19 @@ TInt CServer::Run()
 	if (r != KErrNone)
 		{
 		P("no transport: %d", r);
+		ShowQuery(_L("sydb: cannot open Wi-Fi/TCP"));
+		lock.Close();
 		iFs.Close();
 		return r;
 		}
 	if (iLinkKind == 0)
-		ShowPairingInfo(iPort, iTokenHex);
+		{
+		TInt probe = ((CTcpLink*)iChannel.Link())->ProbeSelf(iPort);
+		ShowPairingInfo(iPort, iTokenHex, probe);
+		}
 	Serve();
 	iChannel.SetLink(0);
+	lock.Close();
 	iFs.Close();
 	return KErrNone;
 	}
@@ -1650,10 +1759,25 @@ void CServer::Serve()
 	for (;;)
 		{
 		TInt r = t->Accept();
+		if (HasStopFlag(iFs))
+			{
+			iFs.Delete(_L("C:\\data\\sydbd.stop"));
+			t->DropClient();
+			ShowQuery(_L("sydb stopped"));
+			return;
+			}
 		if (r != KErrNone)
 			{
-			P("accept -> %d", r);
-			User::After(1000000);
+			P("accept -> %d, reopening RConnection", r);
+			TBuf<96> errMsg;
+			errMsg.Format(_L("sydb link lost (%d). Reconnecting Wi-Fi..."), r);
+			ShowQuery(errMsg);
+			t->Close();
+			if (t->Open(iPort) != KErrNone)
+				{
+				ShowQuery(_L("sydb: Wi-Fi down"));
+				User::After(3000000);
+				}
 			continue;
 			}
 		iChannel.Reset();
