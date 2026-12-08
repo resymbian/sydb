@@ -1,32 +1,38 @@
 # sydb
 
 **adb for Symbian phones.** A native on-phone server (`sydbd.exe`) plus a host CLI that gives you
-files, screen capture and key injection over Wi-Fi (or any byte link).
+files, screen capture and key injection over Bluetooth RFCOMM or Wi-Fi (or any byte link).
 
 The name is inherited from qembian's virtual-phone bridge, but this repository is standalone: no
 emulator required, and it targets real S60 3rd Edition hardware (Nokia E51 first).
 
 ## Status
 
-Version **0.2.0** is the first installable milestone:
+Version **0.2.9** is the current release:
 
 * native server for Symbian 9.2 (S60 3rd FP1), built with the S60 SDK and GCC symbianelf
-* transports: TCP listener (physical phone) and `RBusDevComm` serial unit 1 (qembian's virtual E51)
+* transports: **Bluetooth RFCOMM** (`bt:MAC[:CH]`, default on phone, auto-scans free RFCOMM
+  channels `22`, `20..30`, `13..19` on `KErrInUse`), **TCP over Wi-Fi** (`tcp:HOST[:PORT]`,
+  with `RConnection` auto-reopen), and `RBusDevComm` serial unit 1 (qembian's virtual E51)
 * verbs: `ping`, `info`, `ls`, `pull`, `push` (CRC-checked, atomic-ish via temp file),
   `screenshot` (BMP), `key` (key injection)
-* mandatory authentication: a per-phone token, HMAC-SHA256 challenge/response with a fresh nonce
-  per session (no token on the wire)
-* mandatory **on-phone confirmation**: every TCP client makes the phone show a Yes/No dialog, and
-  the connection is refused unless the person holding it presses Yes; serial authorises the cable
-  once when the daemon starts. If the dialog cannot be shown, there is no connection at all
-* host CLI with `tcp:`, `unix:` and `pty:`/`tty:` transports, English `--help`/`--version`
+* mandatory authentication: an easy-to-type **6-digit pairing code** generated on first start in
+  `C:\data\sydbd.token` (or a custom token in `C:\data\sydbd.ini`), using HMAC-SHA256
+  challenge/response with a fresh nonce per session (no token on the wire)
+* mandatory **on-phone confirmation**: the phone shows a Yes/No dialog naming the remote peer,
+  and the connection is refused unless the person holding it presses Yes. Once approved, the peer
+  is remembered for the full `sydbd` session so subsequent commands run without re-prompting;
+  serial authorises the cable once when the daemon starts. If the dialog cannot be shown, there is
+  no connection at all
+* host CLI with `bt:`, `tcp:`, `unix:` and `pty:`/`tty:` transports, English `--help`/`--version`
   and a bundled skill for AI agents (`sydb skill`)
-* signed SISX with the server, a default `C:\data\sydbd.ini` and a startup-list registration, so
-  it starts after a reboot without an icon or a GUI
+* signed SISX with the server, a default `C:\data\sydbd.ini` (`transport=bt`, `bt_channel=22`),
+  a startup-list registration, and an **App Menu launcher** to start/stop the daemon cleanly and
+  display the 6-digit pairing code and connection info on screen
 * `deb`, `rpm` and Arch packages for the host CLI
-* all of the above exercised on qembian's virtual E51 (`ping`, `info`, `ls`, `push` + `pull` with
-  CRC match, `screenshot` of 240x320x32 BMP, `key`), plus a loopback TCP self test that runs the
-  real socket path (`listen`/`connect`/`accept`/send/recv) on the phone
+* exercised on real Nokia E51 hardware over Bluetooth RFCOMM and Wi-Fi, plus qembian's virtual E51
+  (`ping`, `info`, `ls`, `push` + `pull` with CRC match, `screenshot` of 240x320x32 BMP, `key`),
+  and a loopback TCP self test (`listen`/`connect`/`accept`/send/recv) on the phone
 
 Still to come: rate limiting of authentication across reconnects, `text`/character input,
 `rm`/`mkdir`, process/app listing, sync mode.
@@ -38,42 +44,45 @@ The SISX is the phone side; the other three are the host CLI for your Linux dist
 
 ### Phone (SISX)
 
-The package installs `C:\sys\bin\sydbd.exe`, a default `C:\data\sydbd.ini` (`transport=tcp`,
-port `5555`) and `C:\private\101f875a\import\E0001DC0.rsc`, the S60 startup-list record that
-starts the server at boot.
+The package installs `C:\sys\bin\sydbd.exe`, a default `C:\data\sydbd.ini` (`transport=bt`,
+`bt_channel=22`, `port=5555`), an App Menu launcher, and `C:\private\101f875a\import\E0001DC0.rsc`,
+the S60 startup-list record that starts the server at boot.
 
-1. Copy `sydb-0.2.0.sisx` to the phone and open it from the File Manager.
-2. Reboot. On the first start the server generates a token in `C:\data\sydbd.token`.
-3. Read that file (64 hex characters) with a file manager and give it to the host.
+1. Copy `sydb-0.2.9.sisx` to the phone and open it from the File Manager.
+2. Pair the phone with your Linux host over Bluetooth (for `bt:` transport), or connect to Wi-Fi
+   (if using `transport=tcp` in `C:\data\sydbd.ini`).
+3. Launch **sydbd** from the App Menu (or reboot). On the first start the server generates a
+   6-digit pairing code in `C:\data\sydbd.token` and shows it on screen.
+4. Give that code to the host (either via `--token 123456` or saved in `~/.config/sydb/token`).
 
 ```sh
 mkdir -p ~/.config/sydb
-printf '%s\n' '<64 hex chars from C:\data\sydbd.token>' > ~/.config/sydb/token
+printf '%s\n' '<6-digit code from phone or C:\data\sydbd.token>' > ~/.config/sydb/token
 chmod 600 ~/.config/sydb/token
 ```
 
 The package is self-signed, and the EXE is All-TCB, so installation needs the usual
 installserver/Open4All patches of a jailbroken E51 (the same requirement as the other resymbian
-apps). The server listens on the phone's Wi-Fi interface; the phone does not need Nokia PC Suite.
+apps). The phone does not need Nokia PC Suite.
 
 ### Host (Linux)
 
 **Debian / Ubuntu / Mint**
 
 ```sh
-sudo apt install ./sydb_0.2.0_all.deb
+sudo apt install ./sydb_0.2.9_all.deb
 ```
 
 **Fedora / RHEL / openSUSE (RPM)**
 
 ```sh
-sudo dnf install ./sydb-0.2.0-1.noarch.rpm
+sudo dnf install ./sydb-0.2.9-1.noarch.rpm
 ```
 
 **Arch Linux / Manjaro**
 
 ```sh
-sudo pacman -U sydb-0.2.0-1-any.pkg.tar.zst
+sudo pacman -U sydb-0.2.9-1-any.pkg.tar.zst
 ```
 
 All three install the same `/usr/bin/sydb`, the skill at
@@ -85,6 +94,12 @@ Python module is used.
 ```sh
 sydb --version
 sydb --help
+
+# Bluetooth RFCOMM (default channel 22, or specify :CH if auto-scan picked another)
+sydb -t bt:AA:BB:CC:DD:EE:FF ping
+sydb -t bt:AA:BB:CC:DD:EE:FF:12 --token 123456 info
+
+# Wi-Fi TCP
 sydb -t tcp:192.168.1.50 ping
 sydb -t tcp:192.168.1.50 info
 sydb -t tcp:192.168.1.50 ls 'E:\'
@@ -156,10 +171,11 @@ native tool is missing. `server/package.sh` signs with a fresh development certi
 ## Authentication and connection confirmation
 
 There are two gates, and both are mandatory. First, the phone asks the person holding it whether to
-allow the connection: a system Yes/No dialog naming the remote address (or `the serial cable`). A TCP
-listener shows it for **every accepted client**; the serial transport shows it once when the daemon
-starts. Pressing No, dismissing the dialog, or being unable to show it (for example, if the notifier
-is not available) closes the link or exits the daemon. There is no configuration switch to skip it.
+allow the connection: a system Yes/No dialog naming the remote address (or `the serial cable`).
+Once a peer is approved, it is remembered for the full `sydbd` session so subsequent commands run
+without re-prompting; the serial transport shows it once when the daemon starts. Pressing No,
+dismissing the dialog, or being unable to show it (for example, if the notifier is not available)
+closes the link or exits the daemon. There is no configuration switch to skip it.
 
 Because the dialog waits for a human, the first request can take as long as the user needs; the CLI's
 `--timeout` (60 seconds by default) covers the wait as well as the request. If a command times out on
@@ -215,8 +231,8 @@ start the instance, and look for `SELFTEST ... PASS` lines in `serial.log`. The 
 
 The E51's USB port only offers Nokia's PC Suite/Media transfer/Mass storage functions, and Symbian 9.2
 has no CDC-ACM class driver. Raw USB I/O would need a kernel-side USB function driver plus a host
-driver and kernel signing, so sydb uses TCP over Wi-Fi; USB mass-storage mode is fine for copying the
-EXE and the token, not for the protocol.
+driver and kernel signing, so sydb uses Bluetooth RFCOMM or TCP over Wi-Fi; USB mass-storage mode
+is fine for copying the SISX and the token, not for the protocol.
 
 ## Capabilities and security
 
