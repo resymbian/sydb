@@ -56,7 +56,7 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 
 
 static const char KVersion[] = "0.2.10";
-static _LIT(KLogPath, "C:\\data\\sydbd.log");
+_LIT(KLogPath, "C:\\data\\sydbd.log");
 static const TInt KLogMaxBytes = 65536;
 // Seconds between attempts to bring Bluetooth back when it is off.
 static const TInt KBtRetryMicros = 5000000;
