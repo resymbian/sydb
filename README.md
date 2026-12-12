@@ -14,7 +14,7 @@
 ### Phone (`SISX`)
 
 1. Requires a hacked Symbian phone (`installserver` / Open4All).
-2. Download `sydb-0.2.9.sisx` from [Releases](../../releases) and install it.
+2. Download `sydb-0.2.10.sisx` from [Releases](../../releases) and install it.
 3. Pair the phone with your Linux host over Bluetooth (or connect to Wi-Fi if using `transport=tcp` in `C:\data\sydbd.ini`).
 4. Open **sydbd** from the App Menu (or reboot) to see the 6-digit pairing code.
 
@@ -23,9 +23,9 @@
 Download the `.deb`, `.rpm`, or `.pkg.tar.zst` from [Releases](../../releases):
 
 ```sh
-sudo apt install ./sydb_0.2.9_all.deb        # Debian / Ubuntu
-sudo dnf install ./sydb-0.2.9-1.noarch.rpm   # Fedora / RHEL
-sudo pacman -U sydb-0.2.9-1-any.pkg.tar.zst  # Arch Linux
+sudo apt install ./sydb_0.2.10_all.deb        # Debian / Ubuntu
+sudo dnf install ./sydb-0.2.10-1.noarch.rpm   # Fedora / RHEL
+sudo pacman -U sydb-0.2.10-1-any.pkg.tar.zst  # Arch Linux
 ```
 
 Save your 6-digit code in `~/.config/sydb/token` (or pass `--token 123456`):

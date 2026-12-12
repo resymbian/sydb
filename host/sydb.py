@@ -37,7 +37,7 @@ import sys
 import time
 import zlib
 
-__version__ = "0.2.9"
+__version__ = "0.2.10"
 
 DEFAULT_TRANSPORT = os.environ.get("SYDB_TRANSPORT", "tcp:127.0.0.1:5555")
 DEFAULT_TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".config", "sydb", "token")
@@ -374,21 +374,45 @@ def main(argv):
     try:
         link = Link(a.transport, a.timeout)
     except OSError as e:
-        raise SystemExit("sydb: cannot connect to %s: %s" % (a.transport, e))
+        # Connecting is a single attempt: the user is told what to check.
+        raise SystemExit("sydb: cannot connect to %s: %s%s" % (a.transport, e, bt_hint(a.transport)))
+    token = load_token(a.token, a.token_file)
+    # Read-only verbs may be repeated after a dropped link; push and key may not,
+    # because the phone could already have done the work.
+    retry_ok = a.verb in ("ping", "info", "ls", "pull", "screenshot")
     try:
-        link.authenticate(load_token(a.token, a.token_file))
-        if a.json:
-            if a.verb in ("pull", "push", "screenshot"):
-                raise SystemExit("sydb: --json is not supported for binary verb %r" % a.verb)
-            rep = link.request(a.verb, **dict(zip(a.args[::2], a.args[1::2]))) if a.args else link.request(a.verb)
-            print(json.dumps(rep, indent=2))
-        else:
-            VERBS[a.verb](link, a.args)
+        run_verb(link, a, token)
     except (OSError, RuntimeError) as e:
-        raise SystemExit("sydb: %s" % e)
+        link.close()
+        if not retry_ok:
+            raise SystemExit("sydb: %s" % e)
+        print("sydb: link lost (%s); reconnecting once" % e, file=sys.stderr)
+        try:
+            link = Link(a.transport, a.timeout)
+            run_verb(link, a, token)
+        except (OSError, RuntimeError) as e2:
+            raise SystemExit("sydb: %s%s" % (e2, bt_hint(a.transport)))
     finally:
         link.close()
     return 0
+
+
+def bt_hint(transport):
+    if not transport.startswith("bt:"):
+        return ""
+    return ("\nsydb: check that Bluetooth is ON on the phone, that sydbd is open "
+            "(App Menu), and that the phone is paired with this PC.")
+
+
+def run_verb(link, a, token):
+    link.authenticate(token)
+    if a.json:
+        if a.verb in ("pull", "push", "screenshot"):
+            raise SystemExit("sydb: --json is not supported for binary verb %r" % a.verb)
+        rep = link.request(a.verb, **dict(zip(a.args[::2], a.args[1::2]))) if a.args else link.request(a.verb)
+        print(json.dumps(rep, indent=2))
+    else:
+        VERBS[a.verb](link, a.args)
 
 
 if __name__ == "__main__":

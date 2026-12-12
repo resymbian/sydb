@@ -55,7 +55,11 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.9";
+static const char KVersion[] = "0.2.10";
+static _LIT(KLogPath, "C:\\data\\sydbd.log");
+static const TInt KLogMaxBytes = 65536;
+// Seconds between attempts to bring Bluetooth back when it is off.
+static const TInt KBtRetryMicros = 5000000;
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -1261,6 +1265,8 @@ private:
 	TInt TestStep(CChannel& aClient, const TDesC8& aReqLine, TDes8& aReply);
 	void Serve();
 	void ServeLines();
+	void Log(const TDesC& aText);
+	TInt OpenBtUntilReady(CBtLink* aLink);
 	TBool DoRequest(const CRequest& aReq);
 	void SendError(const CRequest& aReq, TInt aCode, const char* aMsg);
 	void CmdPing(const CRequest& aReq);
@@ -1593,10 +1599,12 @@ TInt CServer::OpenTransport()
 		CBtLink* b = new CBtLink;
 		if (!b)
 			return KErrNoMemory;
-		TInt r = b->Open(iBtChannel);
+		// Bluetooth off at boot is normal (the daemon starts with the phone):
+		// wait for it instead of exiting, and tell the user once.
+		TInt r = OpenBtUntilReady(b);
 		if (r != KErrNone)
 			{
-			P("bt open -> %d", r);
+			P("bt open stopped -> %d", r);
 			delete b;
 			return r;
 			}
@@ -1743,6 +1751,69 @@ static void HandleMenuWhenRunning(RFs& aFs, TInt aLinkKind, TInt aPort, TInt aBt
 			}
 		aFs.Delete(_L("C:\\data\\sydbd.stop"));
 		ShowQuery(_L("sydb stopped"));
+		}
+	}
+
+// Appends one timestamped line to C:\data\sydbd.log. The file is the only record
+// that survives a reboot; RDebug output needs a PC attached to the phone.
+void CServer::Log(const TDesC& aText)
+	{
+	TDateTime dt;
+	TTime now;
+	now.HomeTime();
+	dt = now.DateTime();
+	TBuf<24> stamp;
+	stamp.Format(_L("%02d:%02d:%02d "), dt.Hour(), dt.Minute(), dt.Second());
+	RFile f;
+	TInt r = f.Open(iFs, KLogPath, EFileWrite);
+	if (r == KErrNotFound)
+		r = f.Create(iFs, KLogPath, EFileWrite);
+	if (r != KErrNone)
+		return;
+	TInt size = 0;
+	f.Size(size);
+	if (size > KLogMaxBytes)
+		{
+		f.SetSize(0);
+		size = 0;
+		}
+	TInt pos = size;
+	f.Seek(ESeekStart, pos);
+	TBuf<320> text(stamp);
+	text.Append(aText.Left(320 - stamp.Length() - 2));
+	text.Append(_L("\r\n"));
+	TBuf8<640> bytes;
+	bytes.Copy(text);
+	f.Write(bytes);
+	f.Close();
+	}
+
+// Opens the RFCOMM listener and keeps trying while Bluetooth is off. The user is
+// told once; every later attempt only goes to the log. Returns when it is open, or
+// KErrCancel when a stop was requested while waiting.
+TInt CServer::OpenBtUntilReady(CBtLink* aLink)
+	{
+	TBool warned = EFalse;
+	for (;;)
+		{
+		TInt r = aLink->Open(iBtChannel);
+		if (r == KErrNone)
+			{
+			Log(_L("bt listening"));
+			return KErrNone;
+			}
+		TBuf<64> msg;
+		msg.Format(_L("bt open failed: %d"), r);
+		Log(msg);
+		if (!warned)
+			{
+			warned = ETrue;
+			ShowQuery(_L("Bluetooth is off. Turn it on to use sydb."));
+			}
+		aLink->Close();
+		User::After(KBtRetryMicros);
+		if (HasStopFlag(iFs))
+			return KErrCancel;
 		}
 	}
 
@@ -1946,8 +2017,15 @@ void CServer::Serve()
 				}
 			if (r != KErrNone)
 				{
-				P("bt accept -> %d", r);
-				User::After(1000000);
+				// The listener is dead (Bluetooth switched off, or the stack
+				// reset it). Close it and reopen it; the user hears about it only
+				// if Bluetooth stays off.
+				TBuf<64> msg;
+				msg.Format(_L("bt accept failed: %d, reopening"), r);
+				Log(msg);
+				b->Close();
+				if (OpenBtUntilReady(b) != KErrNone)
+					return;
 				continue;
 				}
 			iChannel.Reset();
@@ -1956,18 +2034,25 @@ void CServer::Serve()
 			b->PeerName(peerText);
 			if (peerText.Length() == 0)
 				peerText = _L("Bluetooth client");
+			{
+			TBuf<96> msg(_L("bt client connected: "));
+			msg.Append(peerText);
+			Log(msg);
+			}
 			if (iAllowedPeer.Length() == 0 || iAllowedPeer != peerText)
 				{
 				if (!ConfirmConnection(peerText))
 					{
 					b->DropClient();
 					P("bt client denied");
+					Log(_L("bt client denied"));
 					continue;
 					}
 				iAllowedPeer.Copy(peerText);
 				}
 			ServeLines();
 			P("bt client gone");
+			Log(_L("bt client gone"));
 			}
 		}
 	CTcpLink* t = (CTcpLink*)iChannel.Link();
