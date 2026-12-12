@@ -25,6 +25,8 @@
 #include <in_sock.h>
 #include <in_iface.h>
 #include <bt_sock.h>
+#include <centralrepository.h>
+#include <btserversdkcrkeys.h>
 // Avkon's global confirmation query, declared directly instead of including
 // <aknglobalconfirmationquery.h>: that header pulls in the whole query-dialog
 // implementation, which needs C++ exceptions that the GCCE 3.4.3 runtime here
@@ -55,11 +57,32 @@ static const TInt KSoftkeyYes = 3005;		// EAknSoftkeyYes
 #define P(fmt, ...) RDebug::Printf("SYDBD: " fmt, ##__VA_ARGS__)
 
 
-static const char KVersion[] = "0.2.10";
+static const char KVersion[] = "0.2.11";
 _LIT(KLogPath, "C:\\data\\sydbd.log");
 static const TInt KLogMaxBytes = 65536;
-// Seconds between attempts to bring Bluetooth back when it is off.
+// Pause between attempts to bring Bluetooth back when it is off.
 static const TInt KBtRetryMicros = 5000000;
+// How often a waiting Accept checks that Bluetooth is still powered.
+static const TInt KBtPollMicros = 2000000;
+
+// Bluetooth radio state from the BT engine's central repository (public SDK key,
+// btserversdkcrkeys.h): 1 on, 0 off, -1 cannot tell. The socket layer does not
+// report a switched-off radio in any dependable way, so errors alone are not enough.
+// CRepository::NewL leaves when the store is missing, and this build has no TRAP,
+// so the store's ROM file is checked first; every E51 ROM carries it.
+static TInt BtPowerState(RFs& aFs)
+	{
+	TEntry e;
+	if (aFs.Entry(_L("Z:\\private\\10202be9\\10204da9.txt"), e) != KErrNone)
+		return -1;
+	CRepository* repo = CRepository::NewL(KCRUidBluetoothPowerState);
+	TInt v = 0;
+	TInt r = repo->Get(KBTPowerState, v);
+	delete repo;
+	if (r != KErrNone)
+		return -1;
+	return v == EBTPowerOn ? 1 : 0;
+	}
 static const TInt KMaxLine = 8192;
 static const TInt KMaxFields = 16;
 static const TInt KChunk = 4096;
@@ -688,15 +711,50 @@ TInt CBtLink::Open(TInt& aChannel)
 	return KErrNone;
 	}
 
-TInt CBtLink::Accept(RFs& /*aFs*/)
+// Waits for a client. A timer wakes the wait every KBtPollMicros to check the radio:
+// when Bluetooth is switched off the listening socket simply never completes, so
+// without this the daemon would sit silent. Returns KErrNotReady in that case.
+TInt CBtLink::Accept(RFs& aFs)
 	{
 	DropClient();
 	TInt r = iConn.Open(iSockServ);
 	if (r != KErrNone)
 		return r;
-	TRequestStatus st;
+	TRequestStatus st, ts;
 	iListen.Accept(iConn, st);
-	User::WaitForRequest(st);
+	RTimer timer;
+	if (timer.CreateLocal() != KErrNone)
+		{
+		// No timer: fall back to a plain blocking accept.
+		User::WaitForRequest(st);
+		if (st.Int() != KErrNone)
+			{
+			iConn.Close();
+			return st.Int();
+			}
+		iConnOpen = ETrue;
+		return KErrNone;
+		}
+	timer.After(ts, KBtPollMicros);
+	for (;;)
+		{
+		User::WaitForRequest(st, ts);
+		if (st.Int() != KRequestPending)
+			break;				// a client, or an error, completed the accept
+		// The timer fired first: is the radio still on?
+		if (BtPowerState(aFs) == 0)
+			{
+			iListen.CancelAccept();
+			User::WaitForRequest(st);
+			timer.Close();
+			iConn.Close();
+			return KErrNotReady;
+			}
+		timer.After(ts, KBtPollMicros);
+		}
+	timer.Cancel();
+	User::WaitForRequest(ts);
+	timer.Close();
 	if (st.Int() != KErrNone)
 		{
 		iConn.Close();
@@ -1267,6 +1325,7 @@ private:
 	void ServeLines();
 	void Log(const TDesC& aText);
 	TInt OpenBtUntilReady(CBtLink* aLink);
+	TInt WaitBtOn();
 	TBool DoRequest(const CRequest& aReq);
 	void SendError(const CRequest& aReq, TInt aCode, const char* aMsg);
 	void CmdPing(const CRequest& aReq);
@@ -1788,14 +1847,41 @@ void CServer::Log(const TDesC& aText)
 	f.Close();
 	}
 
-// Opens the RFCOMM listener and keeps trying while Bluetooth is off. The user is
-// told once; every later attempt only goes to the log. Returns when it is open, or
-// KErrCancel when a stop was requested while waiting.
+// Blocks while the Bluetooth radio is switched off. The user is told once; the wait
+// ends when it is switched on (or its state cannot be read), or with KErrCancel
+// when a stop was requested.
+TInt CServer::WaitBtOn()
+	{
+	TBool warned = EFalse;
+	while (BtPowerState(iFs) == 0)
+		{
+		if (!warned)
+			{
+			warned = ETrue;
+			Log(_L("bt is off"));
+			ShowQuery(_L("Bluetooth is off. Turn it on to use sydb."));
+			}
+		User::After(KBtPollMicros);
+		if (HasStopFlag(iFs))
+			return KErrCancel;
+		}
+	if (warned)
+		{
+		Log(_L("bt is on again"));
+		User::After(1500000);		// let the stack finish powering up
+		}
+	return KErrNone;
+	}
+
+// Opens the RFCOMM listener, waiting while Bluetooth is off and retrying if the
+// stack refuses. Returns KErrNone when it is open, or KErrCancel on a stop request.
 TInt CServer::OpenBtUntilReady(CBtLink* aLink)
 	{
 	TBool warned = EFalse;
 	for (;;)
 		{
+		if (WaitBtOn() != KErrNone)
+			return KErrCancel;
 		TInt r = aLink->Open(iBtChannel);
 		if (r == KErrNone)
 			{
@@ -1805,10 +1891,11 @@ TInt CServer::OpenBtUntilReady(CBtLink* aLink)
 		TBuf<64> msg;
 		msg.Format(_L("bt open failed: %d"), r);
 		Log(msg);
-		if (!warned)
+		if (!warned && BtPowerState(iFs) != 1)
 			{
+			// The radio state could not be read, so this is the only sign of trouble.
 			warned = ETrue;
-			ShowQuery(_L("Bluetooth is off. Turn it on to use sydb."));
+			ShowQuery(_L("Bluetooth is not available. Turn it on to use sydb."));
 			}
 		aLink->Close();
 		User::After(KBtRetryMicros);
@@ -2024,6 +2111,7 @@ void CServer::Serve()
 				msg.Format(_L("bt accept failed: %d, reopening"), r);
 				Log(msg);
 				b->Close();
+				User::After(1000000);	// never retry in a tight loop
 				if (OpenBtUntilReady(b) != KErrNone)
 					return;
 				continue;
